@@ -398,6 +398,16 @@ its job is cancelled (a timeout, an interrupt) runs out is sent `SIGQUIT`,
 and killed shortly after, so a job stuck where cancellation cannot reach it
 leaves the stack of every goroutine there, to say where.
 
+In a suite built with `-race`, a data race fails the job it ran in. The
+worker fails the job itself when the race detector reported a race while
+the job ran. A worker that reports its job's result and then does not exit
+cleanly has also failed the job, whatever it reported, unless the driver
+had told it to stop: the race detector has a process that found a race
+exit non-zero when it ends, after the job has finished, and a goroutine
+the job left running can still panic. The report is in `worker.log`. The
+exit does not make the nodes dirty, since teardown ran; a teardown that
+failed has said so in the result already.
+
 What the driver itself has to say of a job ends the job's trace, as events
 of the component `driver`: that it failed the job for its worker, or that it
 killed processes the worker left running (Linux). The second is a warning no
@@ -672,6 +682,9 @@ func TestSmoke(t *testing.T) {
 	//     assert res.Ok() and inspect the collected results tree ...
 }
 ```
+
+Under `go test -race` the worker is built with the race detector as the test
+is, so a data race in a job, service, or checker fails the job it ran in.
 
 Everything else is ordinary Go unit-testable, and should be: the pure
 functions a service and job are built from, such as readiness predicates,

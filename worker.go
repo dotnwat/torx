@@ -158,6 +158,7 @@ func nodeList(nodes []*Node) string {
 }
 
 func runJob(ctx context.Context, start time.Time, id string, job Job, jc *JobContext) JobResult {
+	races := raceErrors()
 	var runErr error
 	if err := recovered(func() error { return job.Setup(ctx, jc) }); err != nil {
 		runErr = err
@@ -169,6 +170,14 @@ func runJob(ctx context.Context, start time.Time, id string, job Job, jc *JobCon
 	jc.passed = runErr == nil
 	// Teardown runs even when the context was cancelled, so detach from it.
 	tdErr := recovered(func() error { return job.Teardown(context.WithoutCancel(ctx), jc) })
+	// A data race the job ran into fails it, whatever else it did. The race
+	// detector prints its report as it finds a race, and otherwise says so
+	// only by the worker's exit status, once the worker ends, which a stop
+	// the driver sends as the job finishes can take the place of.
+	var raceErr error
+	if n := raceErrors() - races; n > 0 {
+		raceErr = fmt.Errorf("worker: the race detector reported %d data race(s) while the job ran, on standard error", n)
+	}
 
 	res := JobResult{ID: id, Start: start, Stop: time.Now(), Summary: jc.Summary(), Data: jc.Data()}
 	switch {
@@ -185,6 +194,14 @@ func runJob(ctx context.Context, start time.Time, id string, job Job, jc *JobCon
 		res.Error = errorInfo(tdErr)
 	default:
 		res.Status = StatusPass
+	}
+	if raceErr != nil {
+		if res.Status == StatusFail && res.Error != nil {
+			res.Error.Message += "; " + raceErr.Error()
+		} else {
+			res.Status = StatusFail
+			res.Error = errorInfo(raceErr)
+		}
 	}
 	if tdErr != nil {
 		// Stop/clean could not be confirmed, so a service may still be up or data
