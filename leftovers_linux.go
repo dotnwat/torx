@@ -16,15 +16,16 @@ import (
 // those started in turn, wherever they were reparented -- and reports how
 // many it killed. It reads each process's environment as it was at exec,
 // from /proc, and goes round again until it finds none, so that a process
-// forked while it worked does not escape.
+// forked while it worked does not escape. A process is counted once,
+// though a round may find it again: killed is not yet gone.
 func killTagged(tag string) (int, error) {
 	want := []byte(workerTagEnv + "=" + tag)
 	self := os.Getpid()
-	killed := 0
+	killed := map[int]bool{}
 	for range 20 {
 		entries, err := os.ReadDir("/proc")
 		if err != nil {
-			return killed, err
+			return len(killed), err
 		}
 		found := 0
 		for _, e := range entries {
@@ -38,17 +39,17 @@ func killTagged(tag string) (int, error) {
 			}
 			found++
 			if err := syscall.Kill(pid, syscall.SIGKILL); err == nil {
-				killed++
+				killed[pid] = true
 			} else if !errors.Is(err, syscall.ESRCH) {
-				return killed, err
+				return len(killed), err
 			}
 		}
 		if found == 0 {
-			return killed, nil
+			return len(killed), nil
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	return killed, errors.New("torx: processes the worker left keep reappearing")
+	return len(killed), errors.New("torx: processes the worker left keep reappearing")
 }
 
 // hasEnvEntry reports whether env, NUL-separated entries as
