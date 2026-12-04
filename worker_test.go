@@ -382,6 +382,41 @@ func TestBuildNodesLeasesApartFromOtherJobs(t *testing.T) {
 	releasePorts(second)
 }
 
+// TestBuildNodesDoesNotProbeForANodeItCannot builds a remote node and a
+// local one in a network namespace of its own, neither with a port range:
+// a probe on the worker's loopback says nothing of either one's ports, so
+// AllocatePort fails without probing, where it used to hand out a port free
+// on the worker's 127.0.0.1.
+func TestBuildNodesDoesNotProbeForANodeItCannot(t *testing.T) {
+	isolatePortLeases(t)
+	orig := probeFreePort
+	t.Cleanup(func() { probeFreePort = orig })
+	var probed []string
+	probeFreePort = func(host string) (int, error) {
+		probed = append(probed, host)
+		return orig(host)
+	}
+	nodes, err := buildNodes([]NodeDescriptor{
+		{Name: "remote", Address: "203.0.113.7", Scratch: "/s",
+			Backend: BackendDescriptor{Kind: "manifest-remote", Host: "203.0.113.7"}},
+		{Name: "netns", Address: "10.77.0.2", Scratch: "/s",
+			Backend: BackendDescriptor{Kind: "local", Config: json.RawMessage(`{"netns": "/proc/1/ns/net"}`)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range nodes {
+		p, err := n.AllocatePort()
+		if !errors.Is(err, ErrAllocation) {
+			t.Errorf("%s: AllocatePort = (%d, %v), want ErrAllocation", n.Name(), p, err)
+		}
+		n.ReleasePort(p)
+	}
+	if len(probed) != 0 {
+		t.Errorf("probed %v for nodes whose ports cannot be probed from here", probed)
+	}
+}
+
 func TestBuildNodesPortRange(t *testing.T) {
 	// A descriptor carrying a range yields a node whose allocator leases from it.
 	nodes, err := buildNodes([]NodeDescriptor{

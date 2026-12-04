@@ -493,6 +493,11 @@ import _ "github.com/dotnwat/torx/ssh"
 }
 ```
 
+A remote node needs `ports`, the range its services' ports are leased
+from: torx finds free ports by binding on its own host, which says nothing
+about another's, and refuses a remote node without them. Only a local node
+on the host's own network may leave them out.
+
 A node needs a POSIX `sh`. To kill a service's whole process group on
 teardown, and to signal the service's own process rather than a shell around
 it, torx runs each streamed command as the leader of its own process group.

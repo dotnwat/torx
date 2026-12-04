@@ -2,6 +2,7 @@ package torx
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -75,6 +76,18 @@ func TestNodesCoLocatedAreDisjoint(t *testing.T) {
 		}
 		seen[p] = true
 	}
+}
+
+// TestNodeWithoutAllocator calls the port methods of a node built with no
+// allocator, which used to panic on a nil pointer: AllocatePort fails with
+// ErrAllocation, and ReleasePort does nothing.
+func TestNodeWithoutAllocator(t *testing.T) {
+	n := NewNode(NodeConfig{Name: "n", Backend: LocalBackend{}, Scratch: Scratch{Root: "/x"}})
+	p, err := n.AllocatePort()
+	if !errors.Is(err, ErrAllocation) || !strings.Contains(err.Error(), "node n") {
+		t.Errorf("AllocatePort = (%d, %v), want ErrAllocation naming the node", p, err)
+	}
+	n.ReleasePort(40000)
 }
 
 func TestNodeAddr(t *testing.T) {

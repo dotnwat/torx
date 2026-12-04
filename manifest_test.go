@@ -1,8 +1,10 @@
 package torx
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -103,6 +105,7 @@ func TestPoolFromManifestRemoteKind(t *testing.T) {
 		Address: "10.0.0.9",
 		Scratch: "/var/tmp/torx/r0",
 		Backend: BackendDescriptor{Kind: "manifest-remote", Host: "10.0.0.9"},
+		Ports:   &PortRange{Min: 30000, Max: 31000},
 	}}})
 	if err != nil {
 		t.Fatalf("PoolFromManifest: %v", err)
@@ -111,10 +114,49 @@ func TestPoolFromManifestRemoteKind(t *testing.T) {
 	if err != nil {
 		t.Fatalf("allocate: %v", err)
 	}
-	// The remote recipe and reachable address round-trip through the node.
+	// The remote recipe, reachable address, and port range round-trip through
+	// the node.
 	d := descriptorOf(sub.Nodes()[0])
 	if d.Backend.Kind != "manifest-remote" || d.Backend.Host != "10.0.0.9" || d.Address != "10.0.0.9" {
 		t.Errorf("descriptor = %+v, want the remote recipe and address", d)
+	}
+	if d.Ports == nil || *d.Ports != (PortRange{Min: 30000, Max: 31000}) {
+		t.Errorf("descriptor ports = %+v, want the node's range [30000,31000)", d.Ports)
+	}
+}
+
+// TestPoolFromManifestNeedsPortsWhereItCannotProbe loads nodes without a
+// port range: a local node on the host's network is probed for its ports,
+// and a remote node or a local one in a network namespace of its own, whose
+// ports a probe on this host says nothing about, is refused.
+func TestPoolFromManifestNeedsPortsWhereItCannotProbe(t *testing.T) {
+	netns := BackendDescriptor{Kind: "local", Config: json.RawMessage(`{"netns": "/proc/1/ns/net"}`)}
+	for _, mn := range []ManifestNode{
+		{Name: "remote", Address: "203.0.113.7", Scratch: "/s", Backend: BackendDescriptor{Kind: "manifest-remote", Host: "203.0.113.7"}},
+		{Name: "netns", Scratch: "/s", Backend: netns},
+	} {
+		_, err := PoolFromManifest(Manifest{Nodes: []ManifestNode{mn}})
+		if err == nil || !strings.Contains(err.Error(), `needs "ports"`) {
+			t.Errorf("node %s without ports: err = %v, want it refused for want of ports", mn.Name, err)
+		}
+		mn.Ports = &PortRange{Min: 30000, Max: 31000}
+		if _, err := PoolFromManifest(Manifest{Nodes: []ManifestNode{mn}}); err != nil {
+			t.Errorf("node %s with ports: %v", mn.Name, err)
+		}
+	}
+
+	pool, err := PoolFromManifest(Manifest{Nodes: []ManifestNode{manifestNode("local", "local"), manifestNode("plain", "")}})
+	if err != nil {
+		t.Fatalf("local nodes without ports: %v", err)
+	}
+	sub, err := pool.Allocate(Homogeneous(2, NodeSpec{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range sub.Nodes() {
+		if d := descriptorOf(n); d.Ports != nil {
+			t.Errorf("local node %s went on the wire with ports %+v, want none, for the worker to probe", n.Name(), d.Ports)
+		}
 	}
 }
 

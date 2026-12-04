@@ -157,6 +157,8 @@ func FuzzPoolFromManifest(f *testing.F) {
 		   "resources": {"cpus": 4, "memory_mb": 8192, "labels": ["nvme"]},
 		   "backend": {"kind": "local"}}]}`,
 		`{"nodes": [{"name": "n0", "scratch": "/s", "backend": {"kind": "ssh", "host": "h", "config": {"user": "u"}}}]}`,
+		`{"nodes": [{"name": "n0", "scratch": "/s", "backend": {"kind": "manifest-remote", "host": "h"}}]}`,
+		`{"nodes": [{"name": "n0", "scratch": "/s", "backend": {"kind": "local", "config": {"netns": "/proc/1/ns/net"}}}]}`,
 		`{"nodes": [{"name": "n0", "scratch": "/s"}, {"name": "n0", "scratch": "/s"}]}`,
 		`{"nodes": [{"name": "../x", "scratch": "/s"}]}`,
 		`{"nodes": [{"name": "a\\b", "scratch": "/s"}]}`,
@@ -196,6 +198,14 @@ func FuzzPoolFromManifest(f *testing.F) {
 			}
 			if r := mn.Ports; r != nil && (r.Min <= 0 || r.Max <= r.Min) {
 				t.Fatalf("accepted node %q with port range [%d,%d)", mn.Name, r.Min, r.Max)
+			}
+			// A node without a range is probed for its ports, which only a
+			// local node on the host's network can be.
+			if mn.Ports == nil {
+				lb, err := localBackendFrom(mn.Backend)
+				if (mn.Backend.Kind != "" && mn.Backend.Kind != "local") || err != nil || lb.NetNS != "" {
+					t.Fatalf("accepted node %q of kind %q with config %s and no port range", mn.Name, mn.Backend.Kind, mn.Backend.Config)
+				}
 			}
 		}
 	})

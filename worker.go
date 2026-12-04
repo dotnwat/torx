@@ -222,7 +222,11 @@ func buildNodes(descs []NodeDescriptor) ([]*Node, error) {
 	// The job's local nodes share one probe allocator, whose leases keep its
 	// ports apart from those of every other job on this host; a node that
 	// carries a range gets its own range allocator, since its port space is
-	// its own and cannot be probed from here.
+	// its own and cannot be probed from here. A node with neither has no
+	// allocator, and AllocatePort fails on it, rather than hand out a port
+	// that is free on this host's loopback and says nothing of the node's.
+	// A manifest refuses such a node; one can still come from a pool built
+	// in code.
 	local := NewPortAllocator("")
 	nodes := make([]*Node, len(descs))
 	for i, d := range descs {
@@ -230,9 +234,12 @@ func buildNodes(descs []NodeDescriptor) ([]*Node, error) {
 		if err != nil {
 			return nil, err
 		}
-		ports := local
-		if d.Ports != nil {
+		var ports *PortAllocator
+		switch {
+		case d.Ports != nil:
 			ports = NewRangePortAllocator(d.Ports.Min, d.Ports.Max)
+		case probeable(d.Backend, backend):
+			ports = local
 		}
 		nodes[i] = NewNode(NodeConfig{
 			Name:       d.Name,

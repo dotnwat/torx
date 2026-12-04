@@ -74,11 +74,28 @@ func NewRangePortAllocator(lo, hi int) *PortAllocator {
 }
 
 // PortRange bounds the TCP ports a node's allocator hands out, as the half-open
-// interval [Min, Max). It is how a manifest and the wire describe a remote
-// node's port space; an absent range means probe for free ports instead.
+// interval [Min, Max). It is how a manifest and the wire describe the port
+// space of a node whose free ports cannot be found by probing from here: a
+// remote node's, or that of a local node in a network namespace of its own.
+// Such a node must have one. An absent range means probe for free ports
+// instead, which only a local node on the host's own network can be.
 type PortRange struct {
 	Min int `json:"min"`
 	Max int `json:"max"`
+}
+
+// probeable reports whether a node's free ports can be found by probing from
+// this host, which is so only of a local node on the host's own network: a
+// remote node's ports are its host's, and a local node in a network namespace
+// of its own has a port space of its own. d is the node's backend descriptor
+// and b its backend, which is nil for a remote node in the driver, since the
+// driver never builds one.
+func probeable(d BackendDescriptor, b Backend) bool {
+	if d.Kind != "" && d.Kind != "local" {
+		return false
+	}
+	lb, ok := b.(LocalBackend)
+	return ok && lb.NetNS == ""
 }
 
 // Host returns the host this allocator probes.
