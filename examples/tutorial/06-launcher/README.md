@@ -184,9 +184,10 @@ dial and the user, identity file, and known_hosts to dial with, spelled as
 paths inside the driver container. A remote node must have a port range,
 and torx refuses a manifest with one that does not: it finds a local
 node's free ports by binding on its own host, which says nothing about a
-container's. The nodes share one range because each container has a port
-space of its own. The manifest is static, checked in, and copied into
-every run directory.
+container's. The nodes share one range because each container, at an
+address of its own, has a port space of its own; nodes at one address
+would need ranges that do not overlap. The manifest is static, checked
+in, and copied into every run directory.
 
 [`launcher/docker.go`](launcher/docker.go) ties it together: copy `docker/`
 into the run directory, write the keys, `docker compose up --build --wait`

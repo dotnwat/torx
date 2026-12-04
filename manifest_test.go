@@ -208,11 +208,59 @@ func TestPoolFromManifestPorts(t *testing.T) {
 }
 
 func TestPoolFromManifestBadPortRange(t *testing.T) {
-	_, err := PoolFromManifest(Manifest{Nodes: []ManifestNode{{
-		Name: "r0", Scratch: "/s", Backend: BackendDescriptor{Kind: "local"},
-		Ports: &PortRange{Min: 50000, Max: 40000}, // max <= min
-	}}})
-	if err == nil {
-		t.Fatal("expected an error for an invalid port range")
+	for _, r := range []PortRange{
+		{Min: 50000, Max: 40000}, // max <= min
+		{Min: 40000, Max: 40000}, // empty
+		{Min: 0, Max: 10},        // port 0 is no port
+		{Min: 65535, Max: 70000}, // runs past the last port, 65535
+	} {
+		_, err := PoolFromManifest(Manifest{Nodes: []ManifestNode{{
+			Name: "r0", Scratch: "/s", Backend: BackendDescriptor{Kind: "local"}, Ports: &r,
+		}}})
+		if err == nil {
+			t.Errorf("port range [%d,%d) was accepted", r.Min, r.Max)
+		}
+	}
+	// The range may end at the last port.
+	if _, err := PoolFromManifest(Manifest{Nodes: []ManifestNode{{
+		Name: "r0", Scratch: "/s", Backend: BackendDescriptor{Kind: "local"}, Ports: &PortRange{Min: 65000, Max: 65536},
+	}}}); err != nil {
+		t.Errorf("port range [65000,65536): %v", err)
+	}
+}
+
+// TestPoolFromManifestOverlappingRangesAtOneAddress loads nodes with port
+// ranges: nodes at one address share its port space, and a worker leases
+// each node's ports from a range allocator of its own, so ranges that
+// overlap there would hand two nodes one port and are refused. The same
+// range at different addresses, as in the tutorial's container nodes, is
+// fine.
+func TestPoolFromManifestOverlappingRangesAtOneAddress(t *testing.T) {
+	node := func(name, address, host string, lo, hi int) ManifestNode {
+		return ManifestNode{Name: name, Address: address, Scratch: "/s", Ports: &PortRange{Min: lo, Max: hi},
+			Backend: BackendDescriptor{Kind: "manifest-remote", Host: host}}
+	}
+	for name, c := range map[string]struct {
+		nodes []ManifestNode
+		ok    bool
+	}{
+		"one range at one address": {[]ManifestNode{
+			node("a", "10.0.0.5", "", 30000, 31000), node("b", "10.0.0.5", "", 30000, 31000)}, false},
+		"ranges that overlap at one address": {[]ManifestNode{
+			node("a", "10.0.0.5", "", 30000, 31000), node("b", "10.0.0.5", "", 30999, 32000)}, false},
+		"one address, one by the backend's host": {[]ManifestNode{
+			node("a", "10.0.0.5", "", 30000, 31000), node("b", "", "10.0.0.5", 30500, 30600)}, false},
+		"ranges that meet at one address": {[]ManifestNode{
+			node("a", "10.0.0.5", "", 30000, 31000), node("b", "10.0.0.5", "", 31000, 32000)}, true},
+		"one range at different addresses": {[]ManifestNode{
+			node("a", "10.0.0.5", "", 30000, 31000), node("b", "10.0.0.6", "", 30000, 31000)}, true},
+	} {
+		_, err := PoolFromManifest(Manifest{Nodes: c.nodes})
+		switch {
+		case c.ok && err != nil:
+			t.Errorf("%s: %v", name, err)
+		case !c.ok && (err == nil || !strings.Contains(err.Error(), "overlap")):
+			t.Errorf("%s: err = %v, want the ranges refused as overlapping", name, err)
+		}
 	}
 }

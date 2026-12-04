@@ -71,11 +71,12 @@ func LoadManifest(path string) (Manifest, error) {
 // PoolFromManifest builds a Pool from a manifest. It rejects an empty manifest,
 // a node without a name or scratch root, a duplicate name, a backend kind that
 // is neither the built-in "local" nor a registered remote kind (a likely
-// missing blank import), and a node without a port range whose ports cannot be
-// found by probing from here: one that is remote, or in a network namespace of
-// its own. A node's live backend is built only for the local kind: the driver
-// never dials a remote node, so its backend stays nil here and the worker
-// rebuilds it from the descriptor.
+// missing blank import), a node without a port range whose ports cannot be
+// found by probing from here (one that is remote, or in a network namespace of
+// its own), a port range outside 1 to 65535, and two nodes at one address
+// whose port ranges overlap. A node's live backend is built only for the local
+// kind: the driver never dials a remote node, so its backend stays nil here
+// and the worker rebuilds it from the descriptor.
 func PoolFromManifest(m Manifest) (*Pool, error) {
 	if len(m.Nodes) == 0 {
 		return nil, fmt.Errorf("manifest: no nodes")
@@ -86,6 +87,15 @@ func PoolFromManifest(m Manifest) (*Pool, error) {
 	// probes for their ports with an allocator of its own, and this one only
 	// tells descriptorOf that they have no range.
 	probe := NewPortAllocator("")
+	// The ranges of the nodes at each address. Nodes at one address share
+	// its port space, and a job's worker builds each node a range allocator
+	// of its own, so only ranges that do not overlap keep two nodes there
+	// from being handed one port.
+	type namedRange struct {
+		node string
+		r    PortRange
+	}
+	ranges := make(map[string][]namedRange)
 	nodes := make([]*Node, len(m.Nodes))
 	for i, mn := range m.Nodes {
 		if !validComponent(mn.Name) {
@@ -133,6 +143,16 @@ func PoolFromManifest(m Manifest) (*Pool, error) {
 			Scratch:    Scratch{Root: mn.Scratch},
 			Ports:      ports,
 		})
+		if r := mn.Ports; r != nil {
+			at := nodes[i].Addr()
+			for _, o := range ranges[at] {
+				if r.Min < o.r.Max && o.r.Min < r.Max {
+					return nil, fmt.Errorf("manifest: nodes %q and %q are both at %s, and their port ranges [%d,%d) and [%d,%d) overlap",
+						o.node, mn.Name, at, o.r.Min, o.r.Max, r.Min, r.Max)
+				}
+			}
+			ranges[at] = append(ranges[at], namedRange{mn.Name, *r})
+		}
 	}
 	return NewPool(nodes), nil
 }
@@ -142,8 +162,8 @@ func PoolFromManifest(m Manifest) (*Pool, error) {
 // nodes whose ports are found by probing.
 func nodeAllocator(probe *PortAllocator, mn ManifestNode) (*PortAllocator, error) {
 	if r := mn.Ports; r != nil {
-		if r.Min <= 0 || r.Max <= r.Min {
-			return nil, fmt.Errorf("manifest: node %q has an invalid port range [%d,%d)", mn.Name, r.Min, r.Max)
+		if r.Min <= 0 || r.Max <= r.Min || r.Max > 65536 {
+			return nil, fmt.Errorf("manifest: node %q has an invalid port range [%d,%d): it must hold a port, and ports run from 1 to 65535", mn.Name, r.Min, r.Max)
 		}
 		return NewRangePortAllocator(r.Min, r.Max), nil
 	}
