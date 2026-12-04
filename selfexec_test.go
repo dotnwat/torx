@@ -204,6 +204,64 @@ func TestSelfExecLauncherStoppedAfterItsResult(t *testing.T) {
 	}
 }
 
+// A run into a directory an earlier run used does not leave the earlier
+// run's trace and verdict to stand for a worker that died before it opened
+// a trace, or that never started: what the variant's directory says is
+// this launch's alone.
+func TestSelfExecLauncherStartsTheTraceOver(t *testing.T) {
+	const earlier = "the earlier run's verdict"
+	for _, tc := range []struct {
+		name     string
+		launcher SelfExecLauncher
+		started  bool
+	}{
+		// A worker that exits before it reads its assignment.
+		{"dies before its trace", SelfExecLauncher{Path: "/bin/sh", Args: []string{"-c", "exit 3"}}, true},
+		{"never starts", SelfExecLauncher{Path: filepath.Join(t.TempDir(), "no-such-worker")}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runDir := t.TempDir()
+			dir, err := jobResultsDir(runDir, "wtest.pass")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{eventsFile, testLogFile, resultFile} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(earlier+"\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			res, err := tc.launcher.Launch(context.Background(),
+				Assignment{JobID: "wtest.pass", Session: SessionConfig{ResultsDir: runDir}}, &InMemoryEventSink{})
+			if !tc.started {
+				if err == nil {
+					t.Fatalf("Launch of a worker that cannot start: result %+v, want an error", res)
+				}
+				for _, name := range []string{eventsFile, testLogFile, resultFile} {
+					if _, err := os.Stat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("%s of the earlier run is still there (%v)", name, err)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Launch: %v", err)
+			}
+			if res.Status != StatusFail || res.PersistErr != "" {
+				t.Errorf("result = %+v, want a failure, persisted", res)
+			}
+			if saved := savedResult(t, runDir, "wtest.pass"); saved.Status != StatusFail {
+				t.Errorf("result.json = %+v, want the driver's failure", saved)
+			}
+			events, human := traceOf(t, runDir, "wtest.pass")
+			for name, trace := range map[string]string{eventsFile: events, testLogFile: human} {
+				if strings.Contains(trace, earlier) || !strings.Contains(trace, "worker produced no result") {
+					t.Errorf("%s is not what the driver said of this worker alone:\n%s", name, trace)
+				}
+			}
+		})
+	}
+}
+
 func init() {
 	Register("wtest.racy", func() Job { return &wRacyJob{} })
 }

@@ -107,12 +107,19 @@ func (l SelfExecLauncher) Launch(ctx context.Context, a Assignment, sink EventSi
 	// when the run persists results, to worker.log in the variant's
 	// directory as well, so that it stays with the run it explains.
 	var out *workerOutput
-	var outErr error // why the worker's output is not kept, if it is not
+	var outErr error     // why the worker's output is not kept, if it is not
+	var earlierErr error // why what an earlier run left is still there, if it is
 	dir, err := jobResultsDir(a.Session.ResultsDir, variantID(a.JobID, a.Params))
 	switch {
 	case err != nil:
 		outErr = err
 	case dir != "":
+		// What an earlier run into the same directory left is not this
+		// launch's. The driver adds to the trace it finds once the worker
+		// is gone, and a worker that dies before it opens one, or that
+		// never starts, would leave the earlier trace and result.json to
+		// stand for this launch: start them over, as the worker would.
+		earlierErr = removeEarlierRun(dir)
 		if o, err := newWorkerOutput(filepath.Join(dir, workerLogFile)); err != nil {
 			outErr = fmt.Errorf("%s: %w", workerLogFile, err)
 		} else {
@@ -312,6 +319,9 @@ func (l SelfExecLauncher) Launch(ctx context.Context, a Assignment, sink EventSi
 	}
 	if outErr != nil {
 		note(outErr)
+	}
+	if earlierErr != nil {
+		note(earlierErr)
 	}
 	if dir != "" && len(said) > 0 {
 		if err := appendTrace(dir, said); err != nil {

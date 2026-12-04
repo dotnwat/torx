@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -100,6 +102,92 @@ func TestTraceSinkSurfacesWriteFailure(t *testing.T) {
 	s.Emit(Event{Kind: EventLog, Message: "lost", Time: time.Now()})
 	if err := s.Close(); err == nil {
 		t.Errorf("Close = nil though every trace write failed")
+	}
+}
+
+// The driver's events are lines of their own in a trace a worker killed
+// mid-write left ending partway through one, and a reader of the records
+// reaches them: only the event cut short is lost.
+func TestAppendTraceEndsAPartialLine(t *testing.T) {
+	const whole = `{"kind":"log","message":"whole"}`
+	const cut = `{"kind":"log","message":"cut sh`
+	for _, tc := range []struct {
+		name, trace string
+		kept        []string // the worker's messages a reader of the records finds
+	}{
+		{"cut short", whole + "\n" + cut, []string{"whole"}},
+		{"whole but for its newline", whole, []string{"whole"}},
+		{"whole", whole + "\n", []string{"whole"}},
+		{"cut short alone", cut, nil},
+		{"empty", "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, name := range []string{eventsFile, testLogFile} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(tc.trace), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			said := Event{Kind: EventLog, Time: time.Now(), Component: driverComponent, Level: "error", Message: "the driver's"}
+			if err := appendTrace(dir, []Event{said}); err != nil {
+				t.Fatalf("appendTrace: %v", err)
+			}
+			read := func(name string) string {
+				b, err := os.ReadFile(filepath.Join(dir, name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(b)
+			}
+			events, human := read(eventsFile), read(testLogFile)
+			var got []string
+			dec := json.NewDecoder(strings.NewReader(events))
+			for {
+				var e Event
+				if err := dec.Decode(&e); errors.Is(err, io.EOF) {
+					break
+				} else if err != nil {
+					t.Fatalf("decoding %s: %v\n%s", eventsFile, err, events)
+				}
+				got = append(got, e.Message)
+			}
+			if want := append(slices.Clone(tc.kept), said.Message); !slices.Equal(got, want) {
+				t.Errorf("%s holds the records %q, want %q:\n%s", eventsFile, got, want, events)
+			}
+			// The human log keeps the line as it was cut, and the driver's
+			// starts a line of its own.
+			want := renderEvent(said) + "\n"
+			if tc.trace != "" {
+				want = strings.TrimSuffix(tc.trace, "\n") + "\n" + want
+			}
+			if human != want {
+				t.Errorf("%s = %q, want %q", testLogFile, human, want)
+			}
+		})
+	}
+}
+
+// What an earlier run left is removed file by file: one that cannot be
+// removed does not keep the others.
+func TestRemoveEarlierRunRemovesEachItCan(t *testing.T) {
+	dir := t.TempDir()
+	// A directory with something in it, where the events were, cannot be
+	// removed as a file can.
+	if err := os.MkdirAll(filepath.Join(dir, eventsFile, "in-the-way"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{testLogFile, resultFile} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("earlier\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := removeEarlierRun(dir); err == nil {
+		t.Errorf("removeEarlierRun = nil, though %s could not be removed", eventsFile)
+	}
+	for _, name := range []string{testLogFile, resultFile} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s is still there (%v)", name, err)
+		}
 	}
 }
 
