@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -25,6 +26,10 @@ const workerGracePeriod = 10 * time.Second
 // workerTagEnv names the environment entry that tags a worker, and every
 // process it starts, with a tag of the launch's own.
 const workerTagEnv = "TORX_WORKER_TAG"
+
+// driverComponent is the component of the events the driver itself emits
+// of a job, as "worker" is of the worker's own.
+const driverComponent = "driver"
 
 // eventDrainGrace bounds how long Launch keeps draining the worker's event pipe
 // after the worker has exited. The drain normally ends at EOF the instant the
@@ -58,12 +63,30 @@ type SelfExecLauncher struct {
 	Path string
 	Args []string
 	Env  []string
+
+	// grace, when it is not zero, is how long a stopped worker has to exit
+	// in place of workerGracePeriod, which tests shorten.
+	grace time.Duration
 }
 
 var _ WorkerLauncher = SelfExecLauncher{}
 
 // Launch spawns a worker, sends it the assignment, forwards its events to sink,
 // and returns the job's result.
+//
+// The result is the worker's, amended by what only the driver can know. A
+// worker that reported no result has failed its job and left its nodes
+// dirty. A worker that reported one and then did not exit cleanly, other
+// than by what the driver sent it to stop it, has failed its job too,
+// whatever it reported: a worker built with -race that found a data race
+// exits non-zero once the job is over, and a goroutine the job left
+// running can panic then. So has one whose exit could not be learned. Its
+// teardown ran, so the exit does not make its nodes dirty.
+//
+// What the driver has to say of the job -- that it failed it, or that it
+// killed processes the worker left running -- it emits to sink as events of
+// the component "driver", and, when the run persists results, appends to
+// the variant's trace.
 func (l SelfExecLauncher) Launch(ctx context.Context, a Assignment, sink EventSink) (JobResult, error) {
 	path := l.Path
 	if path == "" {
@@ -88,12 +111,19 @@ func (l SelfExecLauncher) Launch(ctx context.Context, a Assignment, sink EventSi
 	// when the run persists results, to worker.log in the variant's
 	// directory as well, so that it stays with the run it explains.
 	var out *workerOutput
-	var outErr error // why the worker's output is not kept, if it is not
+	var outErr error     // why the worker's output is not kept, if it is not
+	var earlierErr error // why what an earlier run left is still there, if it is
 	dir, err := jobResultsDir(a.Session.ResultsDir, variantID(a.JobID, a.Params))
 	switch {
 	case err != nil:
 		outErr = err
 	case dir != "":
+		// What an earlier run into the same directory left is not this
+		// launch's. The driver adds to the trace it finds once the worker
+		// is gone, and a worker that dies before it opens one, or that
+		// never starts, would leave the earlier trace and result.json to
+		// stand for this launch: start them over, as the worker would.
+		earlierErr = removeEarlierRun(dir)
 		if o, err := newWorkerOutput(filepath.Join(dir, workerLogFile)); err != nil {
 			outErr = fmt.Errorf("%s: %w", workerLogFile, err)
 		} else {
@@ -105,7 +135,17 @@ func (l SelfExecLauncher) Launch(ctx context.Context, a Assignment, sink EventSi
 	// Own process group so cancellation reaches the whole worker tree.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	exited := make(chan struct{})
+	grace := l.grace
+	if grace == 0 {
+		grace = workerGracePeriod
+	}
+	// stopped is whether the driver told the worker to stop, and quit
+	// whether it then sent SIGQUIT, for the stacks of a worker still running
+	// once its grace was up. A worker that ends of what the driver sent it
+	// ended of the driver's doing: see endedByStop.
+	var stopped, quit atomic.Bool
 	cmd.Cancel = func() error {
+		stopped.Store(true)
 		// Ask the worker to stop gracefully so it can run teardown; WaitDelay
 		// escalates to a kill if it does not exit in time.
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
@@ -115,17 +155,18 @@ func (l SelfExecLauncher) Launch(ctx context.Context, a Assignment, sink EventSi
 		// dump gets a short grace of its own before the kill, as Stop gives
 		// a command's.
 		go func() {
-			t := time.NewTimer(workerGracePeriod)
+			t := time.NewTimer(grace)
 			defer t.Stop()
 			select {
 			case <-exited:
 			case <-t.C:
+				quit.Store(true)
 				_ = cmd.Process.Signal(syscall.SIGQUIT)
 			}
 		}()
 		return nil
 	}
-	cmd.WaitDelay = workerGracePeriod + defaultDumpGrace
+	cmd.WaitDelay = grace + defaultDumpGrace
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -202,33 +243,88 @@ func (l SelfExecLauncher) Launch(ctx context.Context, a Assignment, sink EventSi
 	_ = eventR.Close()
 	r := <-waitCh
 	waitErr := r.err
-	if r.killed > 0 || r.killErr != nil {
-		msg := fmt.Sprintf("driver: killed %d processes the worker left running", r.killed)
-		if r.killErr != nil {
-			msg += ": " + r.killErr.Error()
-		}
-		sink.Emit(Event{Kind: EventLog, Time: time.Now(), Source: variantID(a.JobID, a.Params), Component: "driver", Level: "warn", Message: msg})
+	id := variantID(a.JobID, a.Params)
+
+	// What the driver itself has to say of the job goes where the worker's
+	// events did, and, the worker being gone, after them in the trace.
+	var said []Event
+	say := func(level, msg string) {
+		e := Event{Kind: EventLog, Time: time.Now(), Source: id, Component: driverComponent, Level: level, Message: msg}
+		sink.Emit(e)
+		said = append(said, e)
 	}
 
-	if !haveResult {
+	// amended is whether the result is no longer the one the worker wrote.
+	amended := false
+	exitErr, unclean := errors.AsType[*exec.ExitError](waitErr)
+	// how is how the worker did not exit cleanly, if it did not: by its
+	// exit status, or with an exit Wait could not learn, as in a driver
+	// that ignores SIGCHLD, whose children the kernel reaps itself.
+	how := ""
+	switch {
+	case unclean:
+		how = "did not exit cleanly: " + exitErr.Error()
+	case cmd.ProcessState == nil:
+		how = fmt.Sprintf("its exit could not be learned: %v", waitErr)
+	}
+	// byStop is whether the worker ended of what the driver sent it, once
+	// it had told the worker to stop.
+	byStop := unclean && stopped.Load() && endedByStop(exitErr, quit.Load())
+	switch {
+	case !haveResult:
 		// The worker died before reporting a result, so its teardown never
 		// completed: mark the node dirty so the driver quarantines it. waitErr is
 		// nil when the worker exited zero without ever sending a result.
-		err := errors.New("driver: worker produced no result")
+		err := errors.New("worker produced no result")
 		if waitErr != nil {
-			err = fmt.Errorf("driver: worker produced no result: %w", waitErr)
+			err = fmt.Errorf("worker produced no result: %w", waitErr)
 		}
-		result = failResult(variantID(a.JobID, a.Params), a.Params, err)
+		say("error", err.Error())
+		result = failResult(id, a.Params, fmt.Errorf("driver: %w", err))
 		result.Dirty = true
+		amended = true
+	case how != "" && !byStop:
+		// The worker said how the job went, and then did not exit as one
+		// whose job is over does: the race detector has a process that found
+		// a race exit non-zero when it ends, which a race after the result
+		// can still make it, and a goroutine the job left running can still
+		// panic. The result stands for the node, whose teardown ran, and not
+		// for the job. An end the driver brought about once it told the
+		// worker to stop is not held against a result already reported. An
+		// exit with a status of the worker's own is the worker's, whenever
+		// the stop came: a stop can find a worker that has already exited.
+		msg := fmt.Sprintf("worker reported %s and then %s", result.Status, how)
+		if out.kept() {
+			msg += "; see " + workerLogFile
+		}
+		say("error", msg)
+		if result.Status == StatusFail && result.Error != nil {
+			// Keep the job's own failure, which came first.
+			result.Error.Message += "; driver: " + msg
+		} else {
+			result.Status = StatusFail
+			result.Error = &ErrorInfo{Message: "driver: " + msg}
+		}
+		amended = true
 	}
+	if r.killed > 0 || r.killErr != nil {
+		msg := fmt.Sprintf("killed %d processes the worker left running", r.killed)
+		if r.killErr != nil {
+			msg += ": " + r.killErr.Error()
+		}
+		say("warn", msg)
+	}
+
 	// The worker's output not kept is a slice of the results tree not
-	// persisted, which the result says, as it says of its own files.
+	// persisted, which the result says, as it says of its own files; so is
+	// what the driver said, when the trace cannot take it.
 	note := func(err error) {
 		msg := "driver: " + err.Error()
 		if result.PersistErr != "" {
 			msg = result.PersistErr + "; " + msg
 		}
 		result.PersistErr = msg
+		amended = true
 	}
 	if outErr == nil {
 		if err := out.failure(); err != nil {
@@ -238,10 +334,18 @@ func (l SelfExecLauncher) Launch(ctx context.Context, a Assignment, sink EventSi
 	if outErr != nil {
 		note(outErr)
 	}
+	if earlierErr != nil {
+		note(earlierErr)
+	}
+	if dir != "" && len(said) > 0 {
+		if err := appendTrace(dir, said); err != nil {
+			note(err)
+		}
+	}
 	// The worker wrote result.json before the driver had anything to add
 	// to it, and a worker that died wrote none: write the result as it
 	// stands, so that the variant's directory says what the run does.
-	if dir != "" && (outErr != nil || !haveResult) {
+	if dir != "" && amended {
 		if err := writeResultJSON(dir, result); err != nil {
 			note(err)
 		}
@@ -264,7 +368,7 @@ type workerOutput struct {
 	file       *os.File
 	outR, errR *os.File // the driver's ends
 	outW, errW *os.File // the worker's ends, which the driver holds until it has started
-	outC, errC *os.File // the console, duplicated
+	outC, errC *os.File // the console, duplicated; nil where it could not be
 	copying    bool
 	done       chan struct{} // closed once worker.log has it all: both copies have ended
 	shown      chan struct{} // closed once the console has had all it will get
@@ -293,12 +397,11 @@ func newWorkerOutput(path string) (*workerOutput, error) {
 	if w.errR, w.errW, err = os.Pipe(); err != nil {
 		return nil, err
 	}
-	if w.outC, err = dupConsole(os.Stdout); err != nil {
-		return nil, fmt.Errorf("stdout: %w", err)
-	}
-	if w.errC, err = dupConsole(os.Stderr); err != nil {
-		return nil, fmt.Errorf("stderr: %w", err)
-	}
+	// A console that cannot be duplicated -- one the suite closed before it
+	// called Main, say -- costs the copy to it, and not worker.log: the
+	// copy writes to a nil file, which takes nothing.
+	w.outC, _ = dupConsole(os.Stdout)
+	w.errC, _ = dupConsole(os.Stderr)
 	ok = true
 	return w, nil
 }
@@ -401,6 +504,41 @@ func (w *workerOutput) close() {
 			_ = f.Close()
 		}
 	}
+}
+
+// endedByStop reports whether e is how a worker ends of what the driver
+// sends it to stop it: a death by the SIGTERM, or by the SIGKILL that
+// follows when it does not exit in time; or, once quit says the driver
+// sent SIGQUIT for its stacks, a death by that, or the exit 2 that Go's
+// handler of SIGQUIT makes once it has printed them. Any other end is the
+// worker's own, whatever the driver sent it: a death by another signal,
+// or an exit with another status.
+func endedByStop(e *exec.ExitError, quit bool) bool {
+	ws, ok := e.Sys().(syscall.WaitStatus)
+	switch {
+	case !ok:
+		return false
+	case ws.Signaled():
+		switch ws.Signal() {
+		case syscall.SIGTERM, syscall.SIGKILL:
+			return true
+		case syscall.SIGQUIT:
+			return quit
+		}
+		return false
+	default:
+		return quit && ws.ExitStatus() == 2
+	}
+}
+
+// kept reports whether worker.log holds anything, which a file that
+// outlasts the launch does.
+func (w *workerOutput) kept() bool {
+	if w == nil {
+		return false
+	}
+	fi, err := w.file.Stat()
+	return err == nil && fi.Size() > 0
 }
 
 // failure is why worker.log is incomplete, if it is.

@@ -14,9 +14,11 @@
 package torx
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -72,18 +74,126 @@ type traceSink struct {
 	err error
 }
 
-// newTraceSink opens the trace files in dir.
+// newTraceSink opens the trace files in dir, starting each over.
 func newTraceSink(dir string) (*traceSink, error) {
-	events, err := os.Create(filepath.Join(dir, eventsFile))
+	return openTraceSink(dir, os.O_WRONLY|os.O_TRUNC)
+}
+
+// openTraceSink opens the trace files in dir for writing, creating one that
+// is not there; how is the access mode, with os.O_TRUNC or os.O_APPEND.
+func openTraceSink(dir string, how int) (*traceSink, error) {
+	open := func(name string) (*os.File, error) {
+		return os.OpenFile(filepath.Join(dir, name), os.O_CREATE|how, 0o666)
+	}
+	events, err := open(eventsFile)
 	if err != nil {
 		return nil, err
 	}
-	human, err := os.Create(filepath.Join(dir, testLogFile))
+	human, err := open(testLogFile)
 	if err != nil {
 		_ = events.Close()
 		return nil, err
 	}
 	return &traceSink{events: events, human: human, enc: json.NewEncoder(events)}, nil
+}
+
+// appendTrace adds events to the end of the trace in dir. It is how the
+// driver's own events of a job reach the job's trace: the worker, which wrote
+// the trace, is gone by the time the driver has anything to say of it. A
+// worker that died before it opened a trace left none, and the events start
+// one. A worker killed as it wrote an event left files that end partway
+// through a line, which is ended first, so that the driver's events are
+// lines of their own: in test_log, the line as it was cut; in
+// events.ndjson, a record cut short is dropped, since a reader of the
+// records would stop at it and never reach the driver's. The event cut
+// short is the only one lost.
+func appendTrace(dir string, events []Event) error {
+	s, err := openTraceSink(dir, os.O_RDWR|os.O_APPEND)
+	if err != nil {
+		return fmt.Errorf("results: trace: %w", err)
+	}
+	if err := endRecord(s.events); err != nil {
+		s.err = err
+	}
+	if err := endLine(s.human); err != nil && s.err == nil {
+		s.err = err
+	}
+	for _, e := range events {
+		s.Emit(e)
+	}
+	return s.Close()
+}
+
+// endLine ends the line f, open to read and to append, ends partway
+// through, if it does.
+func endLine(f *os.File) error {
+	fi, err := f.Stat()
+	if err != nil || fi.Size() == 0 {
+		return err
+	}
+	last := make([]byte, 1)
+	if _, err := f.ReadAt(last, fi.Size()-1); err != nil {
+		return err
+	}
+	if last[0] == '\n' {
+		return nil
+	}
+	_, err = f.Write([]byte{'\n'})
+	return err
+}
+
+// endRecord ends the last record of f, a line of JSON in a file open to
+// read and to append, if the file ends partway through it: a record that is
+// whole but for its newline gets one, and one cut short is dropped.
+func endRecord(f *os.File) error {
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	start, err := lastLine(f, fi.Size())
+	if err != nil || start == fi.Size() {
+		return err
+	}
+	tail := make([]byte, fi.Size()-start)
+	if n, err := f.ReadAt(tail, start); n < len(tail) {
+		return err
+	}
+	if json.Valid(tail) {
+		_, err = f.Write([]byte{'\n'})
+		return err
+	}
+	return f.Truncate(start)
+}
+
+// lastLine is where the last line of f, of size bytes, starts: just past
+// its last newline, or at 0 if it has none.
+func lastLine(f *os.File, size int64) (int64, error) {
+	buf := make([]byte, 64<<10)
+	for end := size; end > 0; {
+		start := max(end-int64(len(buf)), 0)
+		chunk := buf[:end-start]
+		if n, err := f.ReadAt(chunk, start); n < len(chunk) {
+			return 0, err
+		}
+		if i := bytes.LastIndexByte(chunk, '\n'); i >= 0 {
+			return start + int64(i) + 1, nil
+		}
+		end = start
+	}
+	return 0, nil
+}
+
+// removeEarlierRun removes from dir the trace and the result.json an earlier
+// run into it left. It tries each, one it cannot remove leaving the others
+// to go, and reports the first it could not.
+func removeEarlierRun(dir string) error {
+	var first error
+	for _, name := range []string{eventsFile, testLogFile, resultFile} {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) && first == nil {
+			first = fmt.Errorf("results: %w", err)
+		}
+	}
+	return first
 }
 
 // Emit appends the event to both trace files, retaining the first failure.
