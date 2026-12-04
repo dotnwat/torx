@@ -401,12 +401,15 @@ leaves the stack of every goroutine there, to say where.
 In a suite built with `-race`, a data race fails the job it ran in. The
 worker fails the job itself when the race detector reported a race while
 the job ran. A worker that reports its job's result and then does not exit
-cleanly has also failed the job, whatever it reported, unless the driver
-had told it to stop: the race detector has a process that found a race
-exit non-zero when it ends, after the job has finished, and a goroutine
-the job left running can still panic. The report is in `worker.log`. The
-exit does not make the nodes dirty, since teardown ran; a teardown that
-failed has said so in the result already.
+cleanly has also failed the job, whatever it reported: the race detector
+has a process that found a race exit non-zero when it ends, after the job
+has finished, and a goroutine the job left running can still panic. An
+end the driver brought about is not held against it: a death by the
+SIGTERM or SIGKILL it sends to stop a worker, or the exit Go makes on the
+SIGQUIT it sends for the stacks of one still running. An exit with a
+status of the worker's own is, though the stop came first. The report is
+in `worker.log`. The exit does not make the nodes dirty, since teardown
+ran; a teardown that failed has said so in the result already.
 
 What the driver itself has to say of a job ends the job's trace, as events
 of the component `driver`: that it failed the job for its worker, or that it

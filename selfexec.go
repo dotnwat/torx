@@ -63,6 +63,10 @@ type SelfExecLauncher struct {
 	Path string
 	Args []string
 	Env  []string
+
+	// grace, when it is not zero, is how long a stopped worker has to exit
+	// in place of workerGracePeriod, which tests shorten.
+	grace time.Duration
 }
 
 var _ WorkerLauncher = SelfExecLauncher{}
@@ -72,12 +76,12 @@ var _ WorkerLauncher = SelfExecLauncher{}
 //
 // The result is the worker's, amended by what only the driver can know. A
 // worker that reported no result has failed its job and left its nodes
-// dirty. A worker that reported one and then did not exit cleanly, without
-// the driver having told it to stop, has failed its job too, whatever it
-// reported: a worker built with -race that found a data race exits non-zero
-// once the job is over, and a goroutine the job left running can panic
-// then. So has one whose exit could not be learned. Its teardown ran, so
-// the exit does not make its nodes dirty.
+// dirty. A worker that reported one and then did not exit cleanly, other
+// than by what the driver sent it to stop it, has failed its job too,
+// whatever it reported: a worker built with -race that found a data race
+// exits non-zero once the job is over, and a goroutine the job left
+// running can panic then. So has one whose exit could not be learned. Its
+// teardown ran, so the exit does not make its nodes dirty.
 //
 // What the driver has to say of the job -- that it failed it, or that it
 // killed processes the worker left running -- it emits to sink as events of
@@ -131,10 +135,15 @@ func (l SelfExecLauncher) Launch(ctx context.Context, a Assignment, sink EventSi
 	// Own process group so cancellation reaches the whole worker tree.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	exited := make(chan struct{})
-	// stopped is whether the driver told the worker to stop. How a worker
-	// exits after that -- of the signals here, or the kill that follows -- is
-	// the driver's doing.
-	var stopped atomic.Bool
+	grace := l.grace
+	if grace == 0 {
+		grace = workerGracePeriod
+	}
+	// stopped is whether the driver told the worker to stop, and quit
+	// whether it then sent SIGQUIT, for the stacks of a worker still running
+	// once its grace was up. A worker that ends of what the driver sent it
+	// ended of the driver's doing: see endedByStop.
+	var stopped, quit atomic.Bool
 	cmd.Cancel = func() error {
 		stopped.Store(true)
 		// Ask the worker to stop gracefully so it can run teardown; WaitDelay
@@ -146,17 +155,18 @@ func (l SelfExecLauncher) Launch(ctx context.Context, a Assignment, sink EventSi
 		// dump gets a short grace of its own before the kill, as Stop gives
 		// a command's.
 		go func() {
-			t := time.NewTimer(workerGracePeriod)
+			t := time.NewTimer(grace)
 			defer t.Stop()
 			select {
 			case <-exited:
 			case <-t.C:
+				quit.Store(true)
 				_ = cmd.Process.Signal(syscall.SIGQUIT)
 			}
 		}()
 		return nil
 	}
-	cmd.WaitDelay = workerGracePeriod + defaultDumpGrace
+	cmd.WaitDelay = grace + defaultDumpGrace
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -257,6 +267,9 @@ func (l SelfExecLauncher) Launch(ctx context.Context, a Assignment, sink EventSi
 	case cmd.ProcessState == nil:
 		how = fmt.Sprintf("its exit could not be learned: %v", waitErr)
 	}
+	// byStop is whether the worker ended of what the driver sent it, once
+	// it had told the worker to stop.
+	byStop := unclean && stopped.Load() && endedByStop(exitErr, quit.Load())
 	switch {
 	case !haveResult:
 		// The worker died before reporting a result, so its teardown never
@@ -270,15 +283,16 @@ func (l SelfExecLauncher) Launch(ctx context.Context, a Assignment, sink EventSi
 		result = failResult(id, a.Params, fmt.Errorf("driver: %w", err))
 		result.Dirty = true
 		amended = true
-	case how != "" && !stopped.Load():
+	case how != "" && !byStop:
 		// The worker said how the job went, and then did not exit as one
 		// whose job is over does: the race detector has a process that found
 		// a race exit non-zero when it ends, which a race after the result
 		// can still make it, and a goroutine the job left running can still
-		// panic. The result stands for the node, whose teardown
-		// ran, and not for the job. An exit after the driver told the worker
-		// to stop is the driver's doing, by its signal or the kill that
-		// follows, and is not held against a result already reported.
+		// panic. The result stands for the node, whose teardown ran, and not
+		// for the job. An end the driver brought about once it told the
+		// worker to stop is not held against a result already reported. An
+		// exit with a status of the worker's own is the worker's, whenever
+		// the stop came: a stop can find a worker that has already exited.
 		msg := fmt.Sprintf("worker reported %s and then %s", result.Status, how)
 		if out.kept() {
 			msg += "; see " + workerLogFile
@@ -489,6 +503,31 @@ func (w *workerOutput) close() {
 		if f != nil {
 			_ = f.Close()
 		}
+	}
+}
+
+// endedByStop reports whether e is how a worker ends of what the driver
+// sends it to stop it: a death by the SIGTERM, or by the SIGKILL that
+// follows when it does not exit in time; or, once quit says the driver
+// sent SIGQUIT for its stacks, a death by that, or the exit 2 that Go's
+// handler of SIGQUIT makes once it has printed them. Any other end is the
+// worker's own, whatever the driver sent it: a death by another signal,
+// or an exit with another status.
+func endedByStop(e *exec.ExitError, quit bool) bool {
+	ws, ok := e.Sys().(syscall.WaitStatus)
+	switch {
+	case !ok:
+		return false
+	case ws.Signaled():
+		switch ws.Signal() {
+		case syscall.SIGTERM, syscall.SIGKILL:
+			return true
+		case syscall.SIGQUIT:
+			return quit
+		}
+		return false
+	default:
+		return quit && ws.ExitStatus() == 2
 	}
 }
 

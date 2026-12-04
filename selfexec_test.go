@@ -179,32 +179,63 @@ func TestSelfExecLauncherFailsAnUncleanExit(t *testing.T) {
 
 // An exit the driver brought about is not held against a result the worker
 // had already reported: a cancellation that arrives as the job finishes
-// finds a worker that has passed, and signals it all the same.
+// finds a worker that has passed, and signals it all the same. What the
+// driver brings about is a death by the signals it sends -- the SIGTERM,
+// and the SIGKILL of a worker that does not exit in time -- and the exit 2
+// Go makes on the SIGQUIT it sends for the stacks of one still running.
+// Any other end is the worker's own, though the stop came first: an exit
+// with a status of its own, as a stop that finds a worker that has
+// already exited 66 of a data race sees, or a death by another signal.
 func TestSelfExecLauncherStoppedAfterItsResult(t *testing.T) {
-	reported := filepath.Join(t.TempDir(), "reported")
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	var sink InMemoryEventSink
-	var res JobResult
-	var err error
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		res, err = runThen(`: > "$1"; sleep 60`, reported).Launch(ctx, Assignment{JobID: "wtest.pass"}, &sink)
-	}()
-	waitForFile(t, reported)
-	cancel()
-	<-done
-	if err != nil {
-		t.Fatalf("Launch: %v", err)
-	}
-	if res.Status != StatusPass || res.Error != nil || res.Dirty {
-		t.Errorf("result = %+v (error %+v), want the pass the worker reported", res, res.Error)
-	}
-	for _, e := range sink.Events() {
-		if e.Component == driverComponent {
-			t.Errorf("the driver said %q of a worker it stopped itself", e.Message)
-		}
+	for _, tc := range []struct {
+		name, script string
+		grace        time.Duration // the worker's, in place of workerGracePeriod when set
+		fail         string        // in the error of a result the end is held against
+	}{
+		{"dies of the stop", `: > "$1"; sleep 60`, 0, ""},
+		{"exits 2 for its stacks", `trap '' TERM; trap 'exit 2' QUIT; : > "$1"; while :; do sleep 0.1; done`, 300 * time.Millisecond, ""},
+		{"killed after its stacks", `trap '' TERM QUIT; : > "$1"; exec sleep 60`, 300 * time.Millisecond, ""},
+		{"exits of its own", `trap 'exit 66' TERM; : > "$1"; sleep 60`, 0, "exit status 66"},
+		{"dies of another signal", `trap '' TERM; : > "$1"; sleep 0.2; kill -USR1 $$`, 0, "signal: user defined signal 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reported := filepath.Join(t.TempDir(), "reported")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var sink InMemoryEventSink
+			var res JobResult
+			var err error
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				launcher := runThen(tc.script, reported)
+				launcher.grace = tc.grace
+				res, err = launcher.Launch(ctx, Assignment{JobID: "wtest.pass"}, &sink)
+			}()
+			waitForFile(t, reported)
+			cancel()
+			<-done
+			if err != nil {
+				t.Fatalf("Launch: %v", err)
+			}
+			if res.Dirty {
+				t.Errorf("result = %+v, want a clean node: the worker's teardown ran", res)
+			}
+			if tc.fail == "" {
+				if res.Status != StatusPass || res.Error != nil {
+					t.Errorf("result = %+v (error %+v), want the pass the worker reported", res, res.Error)
+				}
+				for _, e := range sink.Events() {
+					if e.Component == driverComponent && e.Level == "error" {
+						t.Errorf("the driver said %q of a worker it stopped itself", e.Message)
+					}
+				}
+				return
+			}
+			if res.Status != StatusFail || res.Error == nil || !strings.Contains(res.Error.Message, tc.fail) {
+				t.Errorf("result = %+v (error %+v), want a failure for the end, %q", res, res.Error, tc.fail)
+			}
+		})
 	}
 }
 
