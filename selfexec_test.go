@@ -34,6 +34,10 @@ func TestMain(m *testing.M) {
 			// whose children the kernel then reaps itself.
 			signal.Ignore(syscall.SIGCHLD)
 		}
+		if os.Getenv("TORX_TEST_DRIVER_NO_STDERR") == "1" {
+			// As a suite that closed its standard error before calling Main.
+			_ = os.Stderr.Close()
+		}
 		os.Exit(driverMain(strings.Fields(os.Getenv("TORX_TEST_DRIVER_ARGS"))))
 	}
 	os.Exit(m.Run())
@@ -257,6 +261,44 @@ func TestSelfExecLauncherStartsTheTraceOver(t *testing.T) {
 				if strings.Contains(trace, earlier) || !strings.Contains(trace, "worker produced no result") {
 					t.Errorf("%s is not what the driver said of this worker alone:\n%s", name, trace)
 				}
+			}
+		})
+	}
+}
+
+// A driver whose standard error was closed before it started runs all the
+// same: its warnings are in the trace alone, and its workers' output in
+// worker.log alone.
+func TestDriverWithoutStandardError(t *testing.T) {
+	for _, persisted := range []bool{false, true} {
+		t.Run("persisted="+strconv.FormatBool(persisted), func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "results")
+			resultsDir := "-results-dir="
+			if persisted {
+				resultsDir = "-results-dir " + dir
+			}
+			cmd := exec.Command(os.Args[0])
+			cmd.Env = append(os.Environ(),
+				"TORX_TEST_DRIVER=1",
+				"TORX_TEST_DRIVER_NO_STDERR=1",
+				"TORX_TEST_DRIVER_ARGS="+resultsDir+" wtest.stderr",
+			)
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("driver: %v\n%s", err, out)
+			}
+			if !strings.Contains(string(out), "PASS   wtest.stderr") {
+				t.Errorf("standard output = %q, want the job to have passed", out)
+			}
+			if !persisted {
+				return
+			}
+			runDir := filepath.Join(dir, "latest")
+			if saved := savedResult(t, runDir, "wtest.stderr"); saved.Status != StatusPass || saved.PersistErr != "" {
+				t.Errorf("result.json = %+v, want a pass, persisted", saved)
+			}
+			if log, err := os.ReadFile(filepath.Join(runDir, "wtest.stderr", workerLogFile)); err != nil || len(log) == 0 {
+				t.Errorf("%s (%v) does not hold the worker's output", workerLogFile, err)
 			}
 		})
 	}

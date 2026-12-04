@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 )
 
 // Main is the entry point a suite binary calls. With a "worker" first argument it
@@ -183,13 +184,13 @@ func driverMain(args []string) int {
 
 	// The driver's warnings go to standard error by a duplicate of it, so
 	// that a console that is gone costs the warnings, which the trace has,
-	// and not the run.
-	console, err := dupConsole(os.Stderr)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "torx:", err)
-		return 2
+	// and not the run. A driver with no standard error to duplicate, closed
+	// before it started, has its warnings in the trace alone.
+	console := io.Discard
+	if f, err := dupConsole(os.Stderr); err == nil {
+		defer func() { _ = f.Close() }()
+		console = f
 	}
-	defer func() { _ = console.Close() }()
 
 	reporters := []Reporter{ConsoleReporter{W: os.Stdout}}
 	var resultsFile *os.File
@@ -211,9 +212,12 @@ func driverMain(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// The sink starts here, past every return that would skip its close.
+	warnings := newDriverWarnings(console)
 	res := Run(ctx, pool, SelfExecLauncher{}, requests,
 		RunOptions{MaxParallel: *parallel, Reporters: reporters, ResultsDir: *resultsDir, RunDir: *runDir, Seed: seed,
-			Sink: driverWarnings{w: console}})
+			Sink: warnings})
+	warnings.close()
 	ok := res.Ok()
 	if resultsFile != nil {
 		// The reporter has written every result by now; a close that fails is
@@ -229,16 +233,51 @@ func driverMain(args []string) int {
 	return 0
 }
 
-// driverWarnings prints the driver's own warnings of a job to w as they
-// come: that it killed processes a worker left running, say, which no result
-// carries. What the driver fails a job for is in the job's result, which the
-// reporters print, and what the job itself logs is in its trace. Each
-// warning is one write, so jobs running at once do not mix theirs on a file.
-type driverWarnings struct{ w io.Writer }
+// driverWarnings prints the driver's own warnings of a job to the console
+// as they come: that it killed processes a worker left running, say, which
+// no result carries. What the driver fails a job for is in the job's result,
+// which the reporters print, and what the job itself logs is in its trace.
+// The console gets the warnings as it keeps up, as it does a worker's
+// output: one that is slow, or that no one reads, costs the warnings, which
+// the trace has, and not the launch that emits them, which would otherwise
+// wait on the console to finish its job. Each warning is one write, so jobs
+// running at once do not mix theirs on a file.
+type driverWarnings struct {
+	lines   chan string
+	written chan struct{} // closed once the console has had all it will get
+}
 
-func (d driverWarnings) Emit(e Event) {
-	if e.Kind == EventLog && e.Component == driverComponent && e.Level == "warn" {
-		_, _ = fmt.Fprintf(d.w, "torx: warning: %s: %s\n", e.Source, e.Message)
+func newDriverWarnings(console io.Writer) *driverWarnings {
+	d := &driverWarnings{lines: make(chan string, consoleBacklog), written: make(chan struct{})}
+	go func() {
+		defer close(d.written)
+		for line := range d.lines {
+			_, _ = io.WriteString(console, line)
+		}
+	}()
+	return d
+}
+
+func (d *driverWarnings) Emit(e Event) {
+	if e.Kind != EventLog || e.Component != driverComponent || e.Level != "warn" {
+		return
+	}
+	select {
+	case d.lines <- fmt.Sprintf("torx: warning: %s: %s\n", e.Source, e.Message):
+	default: // the console is behind; the trace has it
+	}
+}
+
+// close ends the warnings once the run has, which emits no more of them.
+// The console gets outputCloseGrace to take the last of them; one still
+// behind then is left to catch up on its own.
+func (d *driverWarnings) close() {
+	close(d.lines)
+	t := time.NewTimer(outputCloseGrace)
+	defer t.Stop()
+	select {
+	case <-d.written:
+	case <-t.C:
 	}
 }
 

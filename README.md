@@ -411,7 +411,9 @@ failed has said so in the result already.
 What the driver itself has to say of a job ends the job's trace, as events
 of the component `driver`: that it failed the job for its worker, or that it
 killed processes the worker left running (Linux). The second is a warning no
-result carries, and is printed on standard error as well.
+result carries, and is printed on standard error as well, as standard
+error keeps up: one that is slow, or gone, costs the warnings and not the
+run.
 
 Useful flags: `-nodes N` (local pool size), `-parallel N` (concurrent jobs),
 `-results <file>` (newline-delimited JSON results), `-results-dir <dir>` (the

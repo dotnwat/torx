@@ -354,7 +354,7 @@ type workerOutput struct {
 	file       *os.File
 	outR, errR *os.File // the driver's ends
 	outW, errW *os.File // the worker's ends, which the driver holds until it has started
-	outC, errC *os.File // the console, duplicated
+	outC, errC *os.File // the console, duplicated; nil where it could not be
 	copying    bool
 	done       chan struct{} // closed once worker.log has it all: both copies have ended
 	shown      chan struct{} // closed once the console has had all it will get
@@ -383,12 +383,11 @@ func newWorkerOutput(path string) (*workerOutput, error) {
 	if w.errR, w.errW, err = os.Pipe(); err != nil {
 		return nil, err
 	}
-	if w.outC, err = dupConsole(os.Stdout); err != nil {
-		return nil, fmt.Errorf("stdout: %w", err)
-	}
-	if w.errC, err = dupConsole(os.Stderr); err != nil {
-		return nil, fmt.Errorf("stderr: %w", err)
-	}
+	// A console that cannot be duplicated -- one the suite closed before it
+	// called Main, say -- costs the copy to it, and not worker.log: the
+	// copy writes to a nil file, which takes nothing.
+	w.outC, _ = dupConsole(os.Stdout)
+	w.errC, _ = dupConsole(os.Stderr)
 	ok = true
 	return w, nil
 }

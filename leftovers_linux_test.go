@@ -131,7 +131,10 @@ func runLeftoverDriver(t *testing.T, stderr *os.File) (stdout, events, human str
 	t.Helper()
 	dir := t.TempDir()
 	pidfile := filepath.Join(dir, "pid")
-	cmd := exec.Command(os.Args[0])
+	// A driver held up for good fails the test, rather than hanging it.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0])
 	cmd.Env = append(os.Environ(),
 		"TORX_TEST_DRIVER=1",
 		"TORX_TEST_DRIVER_ARGS=-results-dir "+filepath.Join(dir, "results")+" wtest.leftover",
@@ -197,6 +200,39 @@ func TestDriverWarnsAConsoleThatIsGone(t *testing.T) {
 	}
 	_ = r.Close()
 	defer func() { _ = w.Close() }()
+	stdout, events, human := runLeftoverDriver(t, w)
+	const said = "killed 1 processes the worker left running"
+	if !strings.Contains(stdout, "PASS   wtest.leftover") {
+		t.Errorf("standard output = %q, want the job to have passed", stdout)
+	}
+	if !strings.Contains(events, said) || !strings.Contains(human, said) {
+		t.Errorf("the trace does not say %q:\n%s\n%s", said, events, human)
+	}
+}
+
+// A console that no one reads holds up neither the job nor the run: the
+// warning waits on the console only as long as the run does, and the trace
+// still has it.
+func TestDriverWarnsAConsoleNoOneReads(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+	defer func() { _ = w.Close() }()
+	// Fill the pipe, so that the driver's first write to it blocks for as
+	// long as the pipe is open.
+	if err := w.SetWriteDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := w.Write(make([]byte, 4096)); err != nil {
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatal(err)
+			}
+			break
+		}
+	}
 	stdout, events, human := runLeftoverDriver(t, w)
 	const said = "killed 1 processes the worker left running"
 	if !strings.Contains(stdout, "PASS   wtest.leftover") {
