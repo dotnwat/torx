@@ -53,9 +53,11 @@ const (
 // its own.
 type PortAllocator struct {
 	host     string
+	ranged   bool // leases from [rangeMin, rangeMax) rather than probing
 	rangeMin int
 	rangeMax int
 	mu       sync.Mutex
+	next     int                // where the next scan of the range starts
 	leased   map[int]*portLease // nil for a port leased from a range
 }
 
@@ -67,10 +69,11 @@ func NewPortAllocator(host string) *PortAllocator {
 
 // NewRangePortAllocator returns an allocator that hands out ports from the
 // half-open range [lo, hi) without probing, for a node whose port space torx
-// cannot probe from here. The caller's readiness check closes the bind race
-// exactly as for the probe allocator.
+// cannot probe from here. A range with no port in it fails every Allocate.
+// The caller's readiness check closes the bind race exactly as for the probe
+// allocator.
 func NewRangePortAllocator(lo, hi int) *PortAllocator {
-	return &PortAllocator{rangeMin: lo, rangeMax: hi}
+	return &PortAllocator{ranged: true, rangeMin: lo, rangeMax: hi, next: lo}
 }
 
 // PortRange bounds the TCP ports a node's allocator hands out, as the half-open
@@ -115,7 +118,7 @@ func (a *PortAllocator) Host() string {
 func (a *PortAllocator) Allocate() (int, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.rangeMax > a.rangeMin {
+	if a.ranged {
 		return a.allocateFromRange()
 	}
 	return a.allocateByProbe()
@@ -157,12 +160,27 @@ func (a *PortAllocator) allocateByProbe() (int, error) {
 	return 0, Wrap(ErrAllocation, "coordination: allocate port", err)
 }
 
-// allocateFromRange hands out the lowest free port in [rangeMin, rangeMax). The
-// caller holds a.mu.
+// allocateFromRange hands out the range in turn: the first free port from the
+// one after the last it handed out, going round to rangeMin past the end. A
+// port just released is so not the next one handed out, as it would be if
+// the lowest free port were, but comes round again only after the ports
+// after it, which gives a connection its service left in TIME_WAIT time to
+// clear: a server that binds without SO_REUSEADDR cannot bind a port with
+// one. The caller holds a.mu.
 func (a *PortAllocator) allocateFromRange() (int, error) {
-	for p := a.rangeMin; p < a.rangeMax; p++ {
+	n := a.rangeMax - a.rangeMin
+	if n <= 0 {
+		return 0, Wrap(ErrAllocation, "coordination: allocate port",
+			fmt.Errorf("port range [%d,%d) holds no port", a.rangeMin, a.rangeMax))
+	}
+	for i := range n {
+		p := a.rangeMin + (a.next-a.rangeMin+i)%n
 		if _, taken := a.leased[p]; !taken {
 			a.lease(p, nil)
+			a.next = p + 1
+			if a.next == a.rangeMax {
+				a.next = a.rangeMin
+			}
 			return p, nil
 		}
 	}
@@ -181,7 +199,7 @@ func (a *PortAllocator) lease(port int, l *portLease) {
 
 // Range returns the allocator's lease range and whether it is in range mode.
 func (a *PortAllocator) Range() (lo, hi int, ranged bool) {
-	if a.rangeMax > a.rangeMin {
+	if a.ranged {
 		return a.rangeMin, a.rangeMax, true
 	}
 	return 0, 0, false
