@@ -42,8 +42,9 @@ version command through `n.Exec`, which runs a command on the node to
 completion and returns what it printed and how it exited. Without the
 check, an unprepared node would fail at the end of the readiness wait with
 a timeout. With it, the job fails at once and the error says what to do.
-Then it leases a port with `n.AllocatePort()`. The allocator is shared by
-every node on a host, so two services never lease the same port. Then it
+Then it leases a port with `n.AllocatePort()`. The lease holds across the
+host, so no other service there, in this job or one running beside it, is
+handed the same port until this one gives it back. Then it
 launches kvd with `s.StartCaptured`: the process runs with its output
 redirected to `stdout.log` in the service's scratch directory on the node,
 that file is registered for collection into the results tree, and the call

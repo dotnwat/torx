@@ -200,7 +200,10 @@ Guidelines that keep a service portable across the local and ssh backends:
   client on another node can reach it, and record `n.Addr()` (not a hardcoded
   `127.0.0.1`) as the address others dial.
 - **Lease ports with `n.AllocatePort()`** rather than hardcoding one, so services
-  co-located on a host do not collide.
+  co-located on a host do not collide. On a local node a port is leased across
+  the host until the service releases it or the job ends, so the jobs of a run
+  with `-parallel`, and other runs on the host that share its temporary
+  directory, are never handed the same one.
 - **Capture output with `StartCaptured`.** It redirects the process's stdout and
   stderr to a node-local file and collects it into the results tree. For any
   other output (a `--log-file`, a data dump) call `s.AddArtifact(n,
@@ -489,6 +492,12 @@ import _ "github.com/dotnwat/torx/ssh"
   ]
 }
 ```
+
+A remote node needs `ports`, the range its services' ports are leased
+from: torx finds free ports by binding on its own host, which says nothing
+about another's, and refuses a remote node without them. Only a local node
+on the host's own network may leave them out. Nodes at one address share
+its ports, so their ranges must not overlap.
 
 A node needs a POSIX `sh`. To kill a service's whole process group on
 teardown, and to signal the service's own process rather than a shell around

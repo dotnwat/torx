@@ -133,6 +133,12 @@ func execute(ctx context.Context, a Assignment, sink EventSink) JobResult {
 	if err != nil {
 		return fail(err)
 	}
+	// A port the job leased by probing is held against every allocator on
+	// the host until it is released. Give up what the job's services did
+	// not once the job is over: a worker process is about to exit, which
+	// would do it, but a job run in process would hold them for as long as
+	// the process lived.
+	defer releasePorts(nodes)
 	if got, want := len(nodes), jc.PoolSpec().Size(); got != want {
 		return fail(fmt.Errorf("worker: assignment has %d nodes, job needs %d", got, want))
 	}
@@ -213,9 +219,14 @@ func runJob(ctx context.Context, start time.Time, id string, job Job, jc *JobCon
 }
 
 func buildNodes(descs []NodeDescriptor) ([]*Node, error) {
-	// Local nodes co-located on this host share one probe allocator; a node that
-	// carries a range gets its own range allocator, since its port space is its
-	// own and cannot be probed from here.
+	// The job's local nodes share one probe allocator, whose leases keep its
+	// ports apart from those of every other job on this host; a node that
+	// carries a range gets its own range allocator, since its port space is
+	// its own and cannot be probed from here. A node with neither has no
+	// allocator, and AllocatePort fails on it, rather than hand out a port
+	// that is free on this host's loopback and says nothing of the node's.
+	// A manifest refuses such a node; one can still come from a pool built
+	// in code.
 	local := NewPortAllocator("")
 	nodes := make([]*Node, len(descs))
 	for i, d := range descs {
@@ -223,9 +234,12 @@ func buildNodes(descs []NodeDescriptor) ([]*Node, error) {
 		if err != nil {
 			return nil, err
 		}
-		ports := local
-		if d.Ports != nil {
+		var ports *PortAllocator
+		switch {
+		case d.Ports != nil:
 			ports = NewRangePortAllocator(d.Ports.Min, d.Ports.Max)
+		case probeable(d.Backend, backend):
+			ports = local
 		}
 		nodes[i] = NewNode(NodeConfig{
 			Name:       d.Name,
@@ -238,6 +252,15 @@ func buildNodes(descs []NodeDescriptor) ([]*Node, error) {
 		})
 	}
 	return nodes, nil
+}
+
+// releasePorts gives up every port the nodes' allocators still hold.
+func releasePorts(nodes []*Node) {
+	for _, n := range nodes {
+		if n.ports != nil {
+			n.ports.releaseAll()
+		}
+	}
 }
 
 func buildBackend(d BackendDescriptor) (Backend, error) {
