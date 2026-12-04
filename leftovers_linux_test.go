@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,8 +37,13 @@ func (*wLeftoverJob) Run(_ context.Context, jc *JobContext) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	// The pid goes to the file whole or not at all, by a rename, so that the
+	// test never reads the first digits of it.
 	pidfile := jc.Params.String("pidfile", os.Getenv("TORX_TEST_PIDFILE"))
-	if err := os.WriteFile(pidfile, []byte(strconv.Itoa(cmd.Process.Pid)), 0o644); err != nil {
+	if err := os.WriteFile(pidfile+".new", []byte(strconv.Itoa(cmd.Process.Pid)), 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(pidfile+".new", pidfile); err != nil {
 		return err
 	}
 	if jc.Params.Bool("die", false) {
@@ -73,12 +80,10 @@ func TestSelfExecLauncherKillsLeftovers(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Launch: %v", err)
 			}
-			data, err := os.ReadFile(pidfile)
+			pid, err := leftoverPID(t, pidfile)
 			if err != nil {
 				t.Fatalf("the job recorded no pid: %v", err)
 			}
-			pid, _ := strconv.Atoi(string(data))
-			t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
 			if die && res.Status != StatusFail {
 				t.Errorf("a worker killed outright: status %v, want FAIL", res.Status)
 			}
@@ -143,12 +148,10 @@ func runLeftoverDriver(t *testing.T, stderr *os.File) (stdout, events, human str
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, stderr
 	err := cmd.Run()
-	data, perr := os.ReadFile(pidfile)
+	pid, perr := leftoverPID(t, pidfile)
 	if perr != nil {
 		t.Fatalf("the job recorded no pid: %v (driver: %v)\n%s", perr, err, out.String())
 	}
-	pid, _ := strconv.Atoi(string(data))
-	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
 	if err != nil {
 		t.Fatalf("driver: %v\n%s", err, out.String())
 	}
@@ -240,6 +243,48 @@ func TestDriverWarnsAConsoleNoOneReads(t *testing.T) {
 	}
 	if !strings.Contains(events, said) || !strings.Contains(human, said) {
 		t.Errorf("the trace does not say %q:\n%s\n%s", said, events, human)
+	}
+}
+
+// leftoverPID is the pid the job recorded in pidfile, which the test kills
+// once it is over, whatever became of it.
+func leftoverPID(t *testing.T, pidfile string) (int, error) {
+	t.Helper()
+	data, err := os.ReadFile(pidfile)
+	if err != nil {
+		return 0, err
+	}
+	pid, err := parsePID(data)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", filepath.Base(pidfile), err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	return pid, nil
+}
+
+// parsePID is the pid data holds, if it holds one that names a single
+// process. Anything else is never signaled: kill(2) takes pid 0 for the
+// caller's own process group, -1 for every process the caller may
+// signal, and another negative pid for the process group it names; and an
+// int beyond pid_t's 32 bits is cut down to one of those on its way in.
+func parsePID(data []byte) (int, error) {
+	pid, err := strconv.Atoi(string(data))
+	if err != nil || pid < minSignalablePID || pid > math.MaxInt32 {
+		return 0, fmt.Errorf("%q is not a pid", data)
+	}
+	return pid, nil
+}
+
+// parsePID takes a process's pid, and nothing a kill would take for more
+// than one process, or for none: this sends no signal.
+func TestParsePID(t *testing.T) {
+	if pid, err := parsePID([]byte("12345")); err != nil || pid != 12345 {
+		t.Errorf("parsePID(12345) = %d, %v", pid, err)
+	}
+	for _, data := range []string{"", "0", "1", "-1", "-12345", "12a", " 12", "4294967295", "2147483648"} {
+		if pid, err := parsePID([]byte(data)); err == nil {
+			t.Errorf("parsePID(%q) = %d, want an error", data, pid)
+		}
 	}
 }
 
