@@ -18,6 +18,7 @@ func TestPortAllocatorHost(t *testing.T) {
 }
 
 func TestPortAllocatorDistinctAndRelease(t *testing.T) {
+	isolatePortLeases(t)
 	a := NewPortAllocator("")
 	seen := map[int]bool{}
 	var ports []int
@@ -51,9 +52,8 @@ func TestPortAllocatorDistinctAndRelease(t *testing.T) {
 }
 
 func TestPortAllocatorExhaustion(t *testing.T) {
-	orig := probeFreePort
-	defer func() { probeFreePort = orig }()
-	probeFreePort = func(string) (int, error) { return 5000, nil }
+	isolatePortLeases(t)
+	pinProbe(t, 5000)
 
 	a := NewPortAllocator("")
 	if _, err := a.Allocate(); err != nil {
@@ -83,6 +83,7 @@ func TestPortAllocatorProbeError(t *testing.T) {
 }
 
 func TestPortAllocatorBoundedProbes(t *testing.T) {
+	isolatePortLeases(t)
 	orig := probeFreePort
 	defer func() { probeFreePort = orig }()
 	var probes int

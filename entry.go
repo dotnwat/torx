@@ -153,6 +153,11 @@ func driverMain(args []string) int {
 		return 1
 	}
 
+	// A worker killed before its job was over leaves the files of the ports
+	// it leased behind, unlocked. Remove them, with any that a run gone
+	// before this one left, once this run's workers have all exited.
+	defer reapPortLeases()
+
 	// Local nodes keep their scratch in a directory of the run's own, so a
 	// run going at the same time on this host cannot delete what this one's
 	// services are writing.
@@ -317,9 +322,10 @@ func maxDemand(requests []JobRequest, seed uint64) int {
 	return demand
 }
 
-// localPool builds a pool of n local nodes sharing one port allocator, with
+// localPool builds a pool of n local nodes sharing one probe allocator, with
 // their scratch under base, each in a cgroup of its own under cgroupRoot when
-// it is set.
+// it is set. A job's worker probes for the nodes' ports with an allocator of
+// its own (see buildNodes), whose leases keep them apart from other jobs'.
 func localPool(n int, cgroupRoot, base string) (*Pool, error) {
 	ports := NewPortAllocator("")
 	nodes := make([]*Node, n)

@@ -200,7 +200,10 @@ Guidelines that keep a service portable across the local and ssh backends:
   client on another node can reach it, and record `n.Addr()` (not a hardcoded
   `127.0.0.1`) as the address others dial.
 - **Lease ports with `n.AllocatePort()`** rather than hardcoding one, so services
-  co-located on a host do not collide.
+  co-located on a host do not collide. On a local node a port is leased across
+  the host until the service releases it or the job ends, so the jobs of a run
+  with `-parallel`, and other runs on the host that share its temporary
+  directory, are never handed the same one.
 - **Capture output with `StartCaptured`.** It redirects the process's stdout and
   stderr to a node-local file and collects it into the results tree. For any
   other output (a `--log-file`, a data dump) call `s.AddArtifact(n,

@@ -3,13 +3,17 @@
 // Coordination primitives for work co-located on a single host.
 //
 // PortAllocator hands out distinct free TCP ports and remembers them, so
-// multiple services or nodes sharing a host never pick the same one. Scratch
-// computes per-node / per-service working-directory paths. These are in-process
-// helpers; creating the directories happens on the node through its backend.
+// multiple services or nodes sharing a host never pick the same one; a port
+// it finds by probing is leased across the host as well (see portlease.go),
+// so that the allocators of other workers and other runs there do not hand
+// it out either. Scratch computes per-node / per-service working-directory
+// paths in process; creating the directories happens on the node through its
+// backend.
 
 package torx
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"path"
@@ -23,22 +27,36 @@ const (
 )
 
 // PortAllocator hands out distinct free TCP ports and tracks them so a port is
-// never handed out twice; a single allocator should be shared across work
-// co-located on the same host. It is safe for concurrent use. It works one of
-// two ways: by probing (a bind to port 0 on its host) or by leasing from a fixed
-// range. Either way there is an unavoidable race between returning a port and a
-// service binding it -- another process could claim it first -- so callers
-// confirm the service came up with a readiness check.
+// never handed out twice. It is safe for concurrent use. It works one of two
+// ways: by probing (a bind to port 0 on its host) or by leasing from a fixed
+// range.
 //
-// Probing suits co-located local work, where torx can bind on the host. Range
-// leasing suits a dedicated remote node whose port space torx neither shares nor
-// can probe from the driver host.
+// A port found by probing is leased across the host until it is released: no
+// other probe allocator hands it out meanwhile, whether in this process or in
+// another torx process on the host that shares this one's temporary
+// directory, such as another worker of a run with -parallel, or another run.
+// The lease is a lock on a file under $TMPDIR/torx/ports, which the kernel
+// drops when the process ends. An allocator that becomes unreachable with
+// ports still leased may lose them sooner, when the garbage collector closes
+// their files. A port leased from a range takes no host lease: a range is the
+// port space of a node of its own, in a network namespace of its own or on
+// another host, and a node belongs to one job at a time.
+//
+// Either way there is an unavoidable race between returning a port and a
+// service binding it -- a process that takes no lease, such as one binding
+// port 0 itself, could claim it first -- so callers confirm the service came
+// up with a readiness check.
+//
+// Probing suits local work on the host's own network, where torx can bind on
+// the host. Range leasing suits a node whose port space torx neither shares
+// nor can probe from here: a remote node, or one in a network namespace of
+// its own.
 type PortAllocator struct {
 	host     string
 	rangeMin int
 	rangeMax int
 	mu       sync.Mutex
-	leased   map[int]struct{}
+	leased   map[int]*portLease // nil for a port leased from a range
 }
 
 // NewPortAllocator returns an allocator that finds free ports on host by probing
@@ -72,9 +90,11 @@ func (a *PortAllocator) Host() string {
 }
 
 // Allocate returns a free TCP port this allocator has not already handed out,
-// or an error wrapping ErrAllocation if it cannot find one within
+// and, when it probes, one no other allocator on the host holds the lease on.
+// It returns an error wrapping ErrAllocation if it cannot find one within
 // maxPortAttempts probes -- a fail-safe (such as an exhausted ephemeral range)
-// rather than an unbounded loop.
+// rather than an unbounded loop -- or cannot take the lease, because the
+// directory of the host's leases cannot be made or written.
 func (a *PortAllocator) Allocate() (int, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -85,25 +105,39 @@ func (a *PortAllocator) Allocate() (int, error) {
 }
 
 // allocateByProbe finds a free port by binding to port 0 on the host, skipping
-// any it has already handed out. The caller holds a.mu.
+// any it has already handed out and any another allocator on the host holds,
+// and leases it across the host. The caller holds a.mu.
 func (a *PortAllocator) allocateByProbe() (int, error) {
+	refused := 0
 	for range maxPortAttempts {
 		port, err := probeFreePort(a.Host())
 		if err != nil {
 			return 0, Wrap(ErrAllocation, "coordination: allocate port", err)
 		}
 		// A handed-out port stays free at the OS level until its service binds
-		// it, so a probe can legitimately return one that is still leased; skip
-		// it so the port is never handed out twice. Port rotation makes this
-		// rare, so the loop almost always exits on its first iteration.
+		// it, so a probe can legitimately return one that is still leased, by
+		// this allocator or another; skip it so the port is never handed out
+		// twice. Port rotation makes this rare, so the loop almost always exits
+		// on its first iteration.
 		if _, taken := a.leased[port]; taken {
 			continue
 		}
-		a.lease(port)
+		l, err := acquirePortLease(port)
+		if errors.Is(err, errPortLeased) {
+			refused++
+			continue
+		}
+		if err != nil {
+			return 0, Wrap(ErrAllocation, "coordination: allocate port", err)
+		}
+		a.lease(port, l)
 		return port, nil
 	}
-	return 0, Wrap(ErrAllocation, "coordination: allocate port",
-		fmt.Errorf("no free port on %s after %d attempts", a.Host(), maxPortAttempts))
+	err := fmt.Errorf("no free port on %s after %d attempts", a.Host(), maxPortAttempts)
+	if refused > 0 {
+		err = fmt.Errorf("%w, %d of them on ports leased by another allocator", err, refused)
+	}
+	return 0, Wrap(ErrAllocation, "coordination: allocate port", err)
 }
 
 // allocateFromRange hands out the lowest free port in [rangeMin, rangeMax). The
@@ -111,7 +145,7 @@ func (a *PortAllocator) allocateByProbe() (int, error) {
 func (a *PortAllocator) allocateFromRange() (int, error) {
 	for p := a.rangeMin; p < a.rangeMax; p++ {
 		if _, taken := a.leased[p]; !taken {
-			a.lease(p)
+			a.lease(p, nil)
 			return p, nil
 		}
 	}
@@ -119,12 +153,13 @@ func (a *PortAllocator) allocateFromRange() (int, error) {
 		fmt.Errorf("no free port in range [%d,%d)", a.rangeMin, a.rangeMax))
 }
 
-// lease records port as handed out. The caller holds a.mu.
-func (a *PortAllocator) lease(port int) {
+// lease records port as handed out, with its lease on the host, which is nil
+// for a port from a range. The caller holds a.mu.
+func (a *PortAllocator) lease(port int, l *portLease) {
 	if a.leased == nil {
-		a.leased = make(map[int]struct{})
+		a.leased = make(map[int]*portLease)
 	}
-	a.leased[port] = struct{}{}
+	a.leased[port] = l
 }
 
 // Range returns the allocator's lease range and whether it is in range mode.
@@ -135,12 +170,29 @@ func (a *PortAllocator) Range() (lo, hi int, ranged bool) {
 	return 0, 0, false
 }
 
-// Release returns a port to the allocator so it may be handed out again.
-// Releasing a port that was not leased is a no-op.
+// Release returns a port to the allocator so it may be handed out again, and
+// gives up its lease on the host. Releasing a port that was not leased is a
+// no-op.
 func (a *PortAllocator) Release(port int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if l := a.leased[port]; l != nil {
+		l.release()
+	}
 	delete(a.leased, port)
+}
+
+// releaseAll gives up every port the allocator still holds, as a worker does
+// once its job is over.
+func (a *PortAllocator) releaseAll() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for port, l := range a.leased {
+		if l != nil {
+			l.release()
+		}
+		delete(a.leased, port)
+	}
 }
 
 // probeFreePort asks the OS for an unused TCP port on host via a bind to port

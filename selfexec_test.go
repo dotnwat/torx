@@ -28,6 +28,9 @@ func TestMain(m *testing.M) {
 	if (len(os.Args) > 1 && os.Args[1] == "worker") || os.Getenv("TORX_TEST_WORKER") == "1" {
 		os.Exit(workerMain())
 	}
+	if port := os.Getenv(leaseHolderEnv); port != "" {
+		os.Exit(holdPortLease(port))
+	}
 	if os.Getenv("TORX_TEST_DRIVER") == "1" {
 		if os.Getenv("TORX_TEST_DRIVER_IGNORE_SIGCHLD") == "1" {
 			// As a program that embeds the driver and ignores SIGCHLD,

@@ -7,6 +7,7 @@ import (
 )
 
 func TestNode(t *testing.T) {
+	isolatePortLeases(t)
 	n := NewNode(NodeConfig{
 		Name:      "node-0",
 		Role:      "broker",
@@ -53,6 +54,7 @@ func TestNode(t *testing.T) {
 
 func TestNodesCoLocatedAreDisjoint(t *testing.T) {
 	// Co-located nodes share one port allocator and have distinct scratch roots.
+	isolatePortLeases(t)
 	ports := NewPortAllocator("")
 	base := "/tmp/torx-test"
 	a := NewNode(NodeConfig{Name: "node-0", Backend: LocalBackend{}, Scratch: MakeScratch(base, "node-0"), Ports: ports})

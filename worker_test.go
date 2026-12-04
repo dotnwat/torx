@@ -3,10 +3,13 @@ package torx
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +24,35 @@ func init() {
 	Register("wtest.nodes", func() Job { return &wNodeJob{} })
 	Register("wtest.dirtyteardown", func() Job { return &wDirtyTeardownJob{} })
 	Register("wtest.artifact", func() Job { return &wArtifactJob{} })
+	Register("wtest.leaseports", func() Job { return &wLeasePortsJob{} })
+}
+
+// wLeasePortsJob leases ports on its node and leaves them leased, as a
+// service that fails before it can release them does. It records the
+// ports, and fails if one has no lease on the host while it holds it.
+type wLeasePortsJob struct {
+	JobBase
+	svc *fakeService
+}
+
+func (j *wLeasePortsJob) Declare(jc *JobContext) {
+	j.svc = newFakeServiceSpec("s", new([]string), 1)
+	jc.Register(j.svc)
+}
+
+func (j *wLeasePortsJob) Run(_ context.Context, jc *JobContext) error {
+	var ports []int
+	for range 3 {
+		p, err := j.svc.Nodes()[0].AllocatePort()
+		if err != nil {
+			return err
+		}
+		if _, err := os.Stat(filepath.Join(portLeasesDir(), strconv.Itoa(p))); err != nil {
+			return fmt.Errorf("port %d is held with no lease on the host: %w", p, err)
+		}
+		ports = append(ports, p)
+	}
+	return jc.Record(ports)
 }
 
 type wPassJob struct{ JobBase }
@@ -299,6 +331,55 @@ func TestRunWorkerFlagsDirtyOnTeardownFailure(t *testing.T) {
 	if !r.Dirty {
 		t.Errorf("Dirty = false, want true when teardown could not confirm the node clean")
 	}
+}
+
+// TestRunWorkerReleasesTheJobsLeases runs a job that leaves the ports it
+// leased unreleased: once the worker is done with the job, their leases are
+// gone, as they must be for a job run in process, whose process lives on.
+func TestRunWorkerReleasesTheJobsLeases(t *testing.T) {
+	isolatePortLeases(t)
+	r := resultOf(runWorker(t, Assignment{JobID: "wtest.leaseports", Nodes: []NodeDescriptor{
+		{Name: "n0", Scratch: filepath.Join(t.TempDir(), "n0"), Backend: BackendDescriptor{Kind: "local"}},
+	}}))
+	if r == nil || r.Status != StatusPass {
+		t.Fatalf("result = %+v, want PASS", r)
+	}
+	var ports []int
+	if err := json.Unmarshal(r.Data, &ports); err != nil || len(ports) != 3 {
+		t.Fatalf("the job recorded %s (%v), want 3 ports", r.Data, err)
+	}
+	if got := leaseFiles(t); len(got) != 0 {
+		t.Fatalf("lease files %v left after the job, of ports %v", got, ports)
+	}
+}
+
+// TestBuildNodesLeasesApartFromOtherJobs builds the nodes of two jobs, as
+// two parallel workers do, and has the kernel offer both the same port, as
+// it may while the first job's service has not bound it: the second job is
+// refused it until the first is over.
+func TestBuildNodesLeasesApartFromOtherJobs(t *testing.T) {
+	isolatePortLeases(t)
+	const port = 40127
+	pinProbe(t, port)
+	first, err := buildNodes([]NodeDescriptor{{Name: "node-0", Scratch: "/tmp/torx/node-0", Backend: BackendDescriptor{Kind: "local"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := buildNodes([]NodeDescriptor{{Name: "node-1", Scratch: "/tmp/torx/node-1", Backend: BackendDescriptor{Kind: "local"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, err := first[0].AllocatePort(); err != nil || p != port {
+		t.Fatalf("first job: AllocatePort = (%d, %v), want (%d, nil)", p, err, port)
+	}
+	if p, err := second[0].AllocatePort(); err == nil {
+		t.Fatalf("both jobs were handed port %d", p)
+	}
+	releasePorts(first)
+	if p, err := second[0].AllocatePort(); err != nil || p != port {
+		t.Fatalf("once the first job was over, AllocatePort = (%d, %v), want (%d, nil)", p, err, port)
+	}
+	releasePorts(second)
 }
 
 func TestBuildNodesPortRange(t *testing.T) {
