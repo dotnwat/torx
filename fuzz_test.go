@@ -157,11 +157,16 @@ func FuzzPoolFromManifest(f *testing.F) {
 		   "resources": {"cpus": 4, "memory_mb": 8192, "labels": ["nvme"]},
 		   "backend": {"kind": "local"}}]}`,
 		`{"nodes": [{"name": "n0", "scratch": "/s", "backend": {"kind": "ssh", "host": "h", "config": {"user": "u"}}}]}`,
+		`{"nodes": [{"name": "n0", "scratch": "/s", "backend": {"kind": "manifest-remote", "host": "h"}}]}`,
+		`{"nodes": [{"name": "n0", "scratch": "/s", "backend": {"kind": "local", "config": {"netns": "/proc/1/ns/net"}}}]}`,
 		`{"nodes": [{"name": "n0", "scratch": "/s"}, {"name": "n0", "scratch": "/s"}]}`,
 		`{"nodes": [{"name": "../x", "scratch": "/s"}]}`,
 		`{"nodes": [{"name": "a\\b", "scratch": "/s"}]}`,
 		`{"nodes": [{"name": "n0", "scratch": "/s", "ports": {"min": 10, "max": 5}}]}`,
 		`{"nodes": [{"name": "n0", "scratch": "/s", "ports": {"min": 0, "max": 5}}]}`,
+		`{"nodes": [{"name": "n0", "scratch": "/s", "ports": {"min": 65535, "max": 70000}}]}`,
+		`{"nodes": [{"name": "a", "scratch": "/s", "ports": {"min": 30000, "max": 31000}},
+		            {"name": "b", "scratch": "/s", "ports": {"min": 30500, "max": 32000}}]}`,
 		`{"nodes": [{"name": "n0", "scratch": "/s", "resources": {"cpus": -1}}]}`,
 		`{"nodes": [{"name": "n0"}]}`,
 	} {
@@ -194,8 +199,29 @@ func FuzzPoolFromManifest(f *testing.F) {
 			if mn.Scratch == "" {
 				t.Fatalf("accepted node %q without a scratch directory", mn.Name)
 			}
-			if r := mn.Ports; r != nil && (r.Min <= 0 || r.Max <= r.Min) {
+			if r := mn.Ports; r != nil && (r.Min <= 0 || r.Max <= r.Min || r.Max > 65536) {
 				t.Fatalf("accepted node %q with port range [%d,%d)", mn.Name, r.Min, r.Max)
+			}
+			// A node without a range is probed for its ports, which only a
+			// local node on the host's network can be.
+			if mn.Ports == nil {
+				lb, err := localBackendFrom(mn.Backend)
+				if (mn.Backend.Kind != "" && mn.Backend.Kind != "local") || err != nil || lb.NetNS != "" {
+					t.Fatalf("accepted node %q of kind %q with config %s and no port range", mn.Name, mn.Backend.Kind, mn.Backend.Config)
+				}
+			}
+		}
+		// Nodes at one address share its port space, so their ranges must
+		// not overlap.
+		addr := func(mn ManifestNode) string {
+			return NewNode(NodeConfig{Addr: mn.Address, Descriptor: mn.Backend}).Addr()
+		}
+		for i, a := range m.Nodes {
+			for _, b := range m.Nodes[i+1:] {
+				if a.Ports != nil && b.Ports != nil && addr(a) == addr(b) && a.Ports.Min < b.Ports.Max && b.Ports.Min < a.Ports.Max {
+					t.Fatalf("accepted nodes %q and %q at %s with port ranges [%d,%d) and [%d,%d)",
+						a.Name, b.Name, addr(a), a.Ports.Min, a.Ports.Max, b.Ports.Min, b.Ports.Max)
+				}
 			}
 		}
 	})

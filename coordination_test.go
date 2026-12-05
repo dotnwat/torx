@@ -18,6 +18,7 @@ func TestPortAllocatorHost(t *testing.T) {
 }
 
 func TestPortAllocatorDistinctAndRelease(t *testing.T) {
+	isolatePortLeases(t)
 	a := NewPortAllocator("")
 	seen := map[int]bool{}
 	var ports []int
@@ -51,9 +52,8 @@ func TestPortAllocatorDistinctAndRelease(t *testing.T) {
 }
 
 func TestPortAllocatorExhaustion(t *testing.T) {
-	orig := probeFreePort
-	defer func() { probeFreePort = orig }()
-	probeFreePort = func(string) (int, error) { return 5000, nil }
+	isolatePortLeases(t)
+	pinProbe(t, 5000)
 
 	a := NewPortAllocator("")
 	if _, err := a.Allocate(); err != nil {
@@ -83,6 +83,7 @@ func TestPortAllocatorProbeError(t *testing.T) {
 }
 
 func TestPortAllocatorBoundedProbes(t *testing.T) {
+	isolatePortLeases(t)
 	orig := probeFreePort
 	defer func() { probeFreePort = orig }()
 	var probes int
@@ -170,5 +171,52 @@ func TestRangePortAllocator(t *testing.T) {
 	}
 	if _, _, ranged := NewPortAllocator("").Range(); ranged {
 		t.Error("a probe allocator should not report a range")
+	}
+}
+
+// TestRangePortAllocatorTakesTurns releases a port and leases again: the
+// port released is not the next one handed out, as it was when the lowest
+// free port was, but comes round once the ports after it have.
+func TestRangePortAllocatorTakesTurns(t *testing.T) {
+	a := NewRangePortAllocator(30000, 30003)
+	p, err := a.Allocate()
+	if err != nil || p != 30000 {
+		t.Fatalf("Allocate = (%d, %v), want (30000, nil)", p, err)
+	}
+	a.Release(p)
+	for _, want := range []int{30001, 30002, 30000} {
+		if got, err := a.Allocate(); err != nil || got != want {
+			t.Fatalf("Allocate = (%d, %v), want (%d, nil)", got, err, want)
+		}
+	}
+}
+
+// TestRangePortAllocatorWithNoPort builds range allocators whose ranges hold
+// no port: each reports its range, as descriptorOf sends it, and fails
+// every Allocate, where it used to probe the loopback as if it had no range
+// at all. So does a worker's node given such a range on the wire.
+func TestRangePortAllocatorWithNoPort(t *testing.T) {
+	isolatePortLeases(t)
+	orig := probeFreePort
+	t.Cleanup(func() { probeFreePort = orig })
+	probeFreePort = func(host string) (int, error) {
+		t.Errorf("probed %s for a range allocator", host)
+		return orig(host)
+	}
+	for _, r := range []PortRange{{Min: 5000, Max: 5000}, {Min: 6000, Max: 5000}, {}} {
+		a := NewRangePortAllocator(r.Min, r.Max)
+		if lo, hi, ranged := a.Range(); !ranged || lo != r.Min || hi != r.Max {
+			t.Errorf("Range = (%d, %d, %v), want (%d, %d, true)", lo, hi, ranged, r.Min, r.Max)
+		}
+		if p, err := a.Allocate(); !errors.Is(err, ErrAllocation) {
+			t.Errorf("[%d,%d): Allocate = (%d, %v), want ErrAllocation", r.Min, r.Max, p, err)
+		}
+	}
+	nodes, err := buildNodes([]NodeDescriptor{{Name: "n", Scratch: "/x", Backend: BackendDescriptor{Kind: "local"}, Ports: &PortRange{Min: 5000, Max: 5000}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, err := nodes[0].AllocatePort(); !errors.Is(err, ErrAllocation) {
+		t.Errorf("node with range [5000,5000): AllocatePort = (%d, %v), want ErrAllocation", p, err)
 	}
 }

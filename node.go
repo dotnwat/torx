@@ -3,12 +3,12 @@
 // Node: a logical execution target.
 //
 // A Node bundles a Backend (the transport that runs commands and moves files)
-// with the per-node coordination a service needs: a scratch directory, a view
-// of free-port allocation shared with other nodes on the same host, the node's
-// resource capacity and labels, a role, and a logical name. Services bind to
-// Nodes and drive them through the promoted Backend methods, never touching the
-// transport directly. On a single host, nodes stay disjoint through their
-// separate scratch roots and a shared port allocator.
+// with the per-node coordination a service needs: a scratch directory, a port
+// allocator that keeps clear of the ports other nodes on the same host hold,
+// the node's resource capacity and labels, a role, and a logical name.
+// Services bind to Nodes and drive them through the promoted Backend methods,
+// never touching the transport directly. On a single host, nodes stay
+// disjoint through their separate scratch roots and the host's port leases.
 
 package torx
 
@@ -38,8 +38,9 @@ type Node struct {
 // in-process use; Descriptor is the serializable recipe the driver hands a
 // worker so it can rebuild that transport (see descriptorOf). Addr is the node's
 // reachable address, defaulting to the backend host and then the loopback. Ports
-// is shared across nodes co-located on the same host, so they never lease the
-// same port.
+// hands out the node's ports; nodes co-located on one host may share one, and
+// a probe allocator's leases keep its ports apart from every other's on the
+// host either way.
 type NodeConfig struct {
 	Name       string
 	Role       string
@@ -117,13 +118,23 @@ func (n *Node) ServiceScratch(key string) Scratch {
 	return MakeScratch(n.scratch.Root, key)
 }
 
-// AllocatePort leases a free TCP port from the host's shared allocator, so
-// co-located nodes never pick the same one.
+// AllocatePort leases a free TCP port from the node's allocator. A port found
+// by probing is leased across the host, so no other node there is handed it
+// until it is released. A node built without an allocator -- one with no
+// port range whose ports cannot be probed from here -- has no port to give,
+// and AllocatePort fails with ErrAllocation.
 func (n *Node) AllocatePort() (int, error) {
+	if n.ports == nil {
+		return 0, Wrap(ErrAllocation, "coordination: allocate port",
+			fmt.Errorf("node %s has no port range, and its ports cannot be found by probing from here", n.name))
+	}
 	return n.ports.Allocate()
 }
 
-// ReleasePort returns a previously leased port to the shared allocator.
+// ReleasePort returns a previously leased port to the node's allocator, which
+// ends its lease. On a node without an allocator it does nothing.
 func (n *Node) ReleasePort(port int) {
-	n.ports.Release(port)
+	if n.ports != nil {
+		n.ports.Release(port)
+	}
 }

@@ -181,11 +181,13 @@ between provisioning and torx. Each node has a name, the address others
 dial it at (its compose service name, resolved by docker's DNS), a scratch
 root, a port range, and a backend descriptor: `ssh`, with the host to
 dial and the user, identity file, and known_hosts to dial with, spelled as
-paths inside the driver container. The port range must be explicit for a
-remote node: the default allocator finds free ports by listening on the
-driver's own host, which says nothing about a container's. The nodes share
-one range because each container has a port space of its own. The manifest
-is static, checked in, and copied into every run directory.
+paths inside the driver container. A remote node must have a port range,
+and torx refuses a manifest with one that does not: it finds a local
+node's free ports by binding on its own host, which says nothing about a
+container's. The nodes share one range because each container, at an
+address of its own, has a port space of its own; nodes at one address
+would need ranges that do not overlap. The manifest is static, checked
+in, and copied into every run directory.
 
 [`launcher/docker.go`](launcher/docker.go) ties it together: copy `docker/`
 into the run directory, write the keys, `docker compose up --build --wait`
